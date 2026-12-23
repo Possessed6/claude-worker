@@ -57,6 +57,22 @@
   - Unified report separation of monitor runtime status, data coverage, simulation state and
     scientific judgment; unknown/incomplete never reported normal; historical severe
     anomalies not masked by later gaps/normal values/recovery.
+- Independent cross-review fixes: `--stop-on-status normal` only stops on normal severity
+  and unknown no longer satisfies note/abnormal/critical thresholds; PID-exit evaluation
+  happens after reading backlog and end-like partial tails so a normal End in backlog is not
+  misattributed as process_exit; paused daemon refreshes derived state on authorization/rule
+  changes and status/list compute live derived values; inbox request ids validated against
+  `[A-Za-z0-9_-]{1,64}` with safe ack/reply paths (path traversal rejected); end-like partial
+  flush is scoped to matching source(s) so other sources keep their line boundaries; rule
+  definition fingerprint (version + metric/phase semantics) controls superseded marking so
+  identical-content restore and removed metrics never silently clear old violations, while
+  superseded historical anomalies are excluded from active/current severity/stop conditions;
+  multi-source anomalies take per-source time/iteration/phase, top-level multi-source time
+  fields are null, aggregate `by_unit` merges across sources with unit-level `by_source`;
+  built-in Time NaN recovers on later finite Time (historical critical severity retained);
+  first rule load emits no false `rules_changed`; single-match `by_unit` uses `default`;
+  nested non-top-level duplicate identity-like keys in meta no longer reject or misreport
+  top-level lines. Added 7 regression tests (115 total) and updated docs accordingly.
 - Tests: added regression coverage for all 10 findings and general research CLI contracts
   (offline fake CLI only; no real model requests). Updated legacy equal-length ambiguity
   assertion to stricter `uncertain` semantics with distinct-cwd positive control.

@@ -1,4 +1,4 @@
-# claude-worker configuration example (v1.2.0).
+# claude-worker configuration example (v1.4.0).
 # Copy to ~/.config/claude-worker/config.toml and edit.
 # Flat "key = value" TOML subset: strings in double quotes, ints/floats, bools, arrays.
 # Inline comments (#) are allowed outside quoted strings.

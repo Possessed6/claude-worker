@@ -25,7 +25,7 @@
 - 日志出现 End、pid 退出、stop/signal 或达到时长/检查上限时，会在最终判定前做有界排空：每轮读 `max_read_bytes`，在 `MONITOR_DRAIN_MAX_ROUNDS`（1024 轮）、`MONITOR_DRAIN_MAX_BYTES`（64 MiB）、`MONITOR_DRAIN_MAX_SECONDS`（5 s）内继续读，直到所有来源 backlog 为 0。
 - 若排空到边界仍未读完，记录 `drain_incomplete` gap（含 backlog 字节数），报告数据覆盖不完整，终态记为 failed（如 `end_drain_incomplete` / `pid_exit_drain_incomplete`），绝不误报正常结束。
 - 无换行最后一行会在排空完成或最终化时冲刷（`unterminated_tail_processed` gap），按完整行解析异常/指标并标注 `unterminated_tail: true`。
-- End 状态按每个来源的当前文件代际记录；只有所有配置来源当前代际都见到 End，才认为全局正常结束。若 End 后又出现非空行，清除该源 End 并记 `content_after_end` gap；若后续内容包括 FATAL，终态为 `fatal_after_end` failed，不把“旧 End”当正常完成。
+- End 状态按每个来源的当前文件代际记录；只有所有配置来源当前代际都见到 End，才认为全局正常结束。若 End 后又出现非空行，清除该源 End 并记 `content_after_end` gap；若后续内容包括 FATAL，终态为 `fatal_after_end` failed，不把“旧 End”当正常完成。无换行 partial 若匹配 end pattern，只冲刷该来源自身尾行；其他来源尚未换行的 partial 继续缓冲，直到各自补齐换行或真正的全源 End/pid 退出/停止排空阶段，避免拆坏其他来源的指标行。PID 退出判定在读取可用积压并处理 end-like 尾行之后进行：若未读积压中已有合法 End 并正常结束，不写 `process_exit` abnormal 异常/gap；只有没有有效 End 时才记录 `process_exit` 与 abnormal_exit。
 - pid 退出后若未见正常 End，终态 `abnormal_exit` failed（先排空积压）；报告同时明确：无 `--pid` 时无法观测进程异常退出，退出码本身不可从 `/proc` 观测。
 
 ### 3.2 原地重写检测（P0-2）
@@ -36,17 +36,17 @@
 ### 3.3 规则生命周期（P0-3）
 
 - rules JSON 顶层可含 `version`（字符串或有限数值）；运行状态记录规则 path、status(`ok|missing|invalid|denied|unreadable|unconfigured`)、error、sha256、version、mtime/size、generation、规则名、需求摘要与 last_known。
-- daemon/CLI 每次检查与请求按当前配置重新校验规则。规则缺失/损坏/拒读/内容变化/版本变化会递增 `rules_generation`，写 `rules_missing`/`rules_invalid`/`rules_denied`/`rules_unreadable`/`rules_changed` gap；旧规则指标归档到 `stale_rule_metrics`，旧规则异常标 `rule_superseded`（不作为当前有效判断）。失效期间整体 severity 为 `unknown`，不报正常、不沿用旧值。
-- 规则恢复后，当前文件代际必须重新观测每个已配置规则指标，才从 `rules_observation.missing_observations` 消失；此前缺测期间保持 unknown/降级，不用历史值补当前代际。
+- daemon/CLI 每次检查与请求按当前配置重新校验规则。规则缺失/损坏/拒读/内容变化/版本变化会递增 `rules_generation`，写 `rules_missing`/`rules_invalid`/`rules_denied`/`rules_unreadable`/`rules_changed` gap；首次加载不写虚假的 `rules_changed`。规则缺失/损坏/拒读期间**不得报正常**：若没有其他未恢复异常，整体 severity 为 `unknown`；若已有未恢复的 abnormal/critical 异常，则保持其严重度并在 `unknowns` 列出 `rules_unavailable`/`rule_observations_incomplete`（符合“严重异常不得被后续缺口掩盖”）。失效期间不沿用旧指标值，旧指标归档到 `stale_rule_metrics`。
+- 规则定义指纹由 `version` 与 metrics/phases 的名称、pattern、组、单位、阈值、severity 构成。仅当规则定义**确实变化**、新规则仍包含同名规则时，旧规则违规才标 `rule_superseded`：保留在 `anomalies`/全量报告中（不标 recovered、不删除），但不计入 `anomalies_active`、当前 `severity`、`stop_on_status`/`stop_on_fatal`（新增 `anomalies_superseded` 计数）。规则缺失/损坏/拒读期间不标 superseded；按相同内容恢复也不标 superseded（旧真实违规继续有效）；新规则删除该指标时不标 superseded（不得静默清除）。规则恢复后，当前文件代际必须重新观测每个已配置规则指标，才从 `rules_observation.missing_observations` 消失；此前缺测期间保持 unknown/降级，不用历史值补当前代际。
 
 ### 3.4 多匹配与多 rank（P0-4）
 
-- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；无 unit 时保留列/匹配位置扩展。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。
+- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；单行多匹配且无 unit 时保留列/匹配位置扩展（`col:N`）；单匹配且无 unit 时归入 `by_unit.default`，不按行前缀列位置碎片化。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。多来源时逐来源 `metrics_by_source` 完整保留；顶层聚合指标的 `by_unit` 会跨来源合并 count/min/max/last 并保留 unit 内 `by_source`，不同来源不相互抵消。
 - 同一行不同 unit 的异常不会相互抵消或覆盖恢复；异常记录保留 `source`、`source_unit`、`column`、`match_index`、`generation`、`rule_generation`、`rule_version`、`evidence_path`、行号/字节偏移/数值/单位。恢复仅匹配同 source、同文件代际、同规则代际、同 unit。
 
 ### 3.5 来源/代际隔离（P1-3）
 
-- 时间、迭代、阶段、指标、异常、End 状态都按 source + 文件 generation 独立维护。两个日志分别从 Time 1 到 2 不会互相触发时间回退；轮转建立新代际，旧代际指标进入 `historical_metrics`，新代际缺 energy 时不会用旧值填补（`rules_observation.missing_observations` 保留），旧代际未恢复异常仍保持未恢复。
+- 时间、迭代、阶段、指标、异常、End 状态都按 source + 文件 generation 独立维护。异常/指标的 `physical_time`/`iteration`/`phase` 取当前来源文件状态，不从其他来源或全局值回退；多来源时顶层 `physical_time`/`iteration`/`phase` 为 null（避免按配置顺序取最后来源造成“假回退”误读），逐来源值以 `source_states` 为准。两个日志分别从 Time 1 到 2 不会互相触发时间回退；轮转建立新代际，旧代际指标进入 `historical_metrics`，新代际缺 energy 时不会用旧值填补（`rules_observation.missing_observations` 保留），旧代际未恢复异常仍保持未恢复。内建 `Time` 出现 NaN/Inf 后，同代际后续有限 Time 会标记该 non_finite 异常 `recovered`（记录恢复行/值）；按统一判定，历史 critical 严重度仍保留、不被恢复状态掩盖。
 - 报告提供 `source_states`、`end_sources`、`sources_not_ended`、`metrics_by_source`、`observed_rule_metrics_by_source` 等字段；单源 End 不提前结束其他仍在运行的源。
 
 ### 3.6 暂停/轮转/旧尾部（P1-2）
@@ -84,7 +84,7 @@
 
 ## 5. 模型分析调度（P1-1）
 
-- 显式启用 `--model-analysis` 后，模型分析与报告周期按策略到期触发：同一时刻到期只触发一次，不补发积压；多个周期到期按网格推进，不 burst；受 `--max-model-requests` 与可选 `--budget` 限制，超限记入 `model_skipped`（含原因）并在报告中可见；模型超时/二进制缺失记 `model_errors` 而不停止监测。报告应用 `--report-interval-s` 周期及显式 `report` 请求。
+- 显式启用 `--model-analysis` 后，模型分析与报告周期按策略到期触发：同一时刻到期只触发一次，不补发积压；多个周期到期按网格推进，不 burst；请求前检查累计成本与 `--max-model-requests`，并把剩余 `--budget` 传给受限 Worker，超限记入 `model_skipped`（含原因）并在报告中可见；模型超时/二进制缺失记 `model_errors` 而不停止监测。报告应用 `--report-interval-s` 周期及显式 `report` 请求。`--stop-on-status normal` 仅在当前 severity 为 `normal` 时停止；`unknown` 不会被当作达到 `note`/`abnormal`/`critical` 条件，`normal` 也不会在异常/未知状态触发停止。
 - 模型分析的调度/次数/超时/缺失二进制可以用可控时钟和隔离 fake 进程离线测试；真实模型推理质量不在离线测试覆盖内。
 
 ## 6. 已知限制（必须如实向用户说明）
@@ -93,4 +93,6 @@
 - 无 `--pid` 时无法观测求解器异常退出；有 `--pid` 时退出码不可从 `/proc` 精确获得。
 - 重写检测基于连续性窗口，无法识别保持窗口字节不变的重写；`unparsed_lines`、未覆盖规则指标、旧尾部不可用、权限撤销、排空不完整等都会明确降级为未知/不完整，不宣称绝对完整。
 - 监测 daemon 不修改/停止/重启仿真，不自动修复数据；所有判断和干预由主 Agent/用户完成。
+- 暂停/两次检查之间发生多次轮转时，已跟踪旧 inode 的尾部会被排空；若中间新建文件在未被读取前就被再次改名或删除（未跟踪 inode），其内容无法恢复也不伪造，轮转 gap 保留实际观察到的信息。
+- inbox 请求 `id` 仅接受 `[A-Za-z0-9_-]{1,64}`；非法 id（路径分隔符、`..`、空串等）请求被拒绝并写安全命名的 ack，不用于 replies/acks 路径拼接。
 - 离线 fake CLI 只验证编排、调度、隔离和证据链，不能证明真实模型的科研推理质量。

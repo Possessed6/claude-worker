@@ -5313,7 +5313,10 @@ class TestMonitor(Base):
         self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
                                  encoding="utf-8")
         self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is True
-                      and self.state_of(mid)["severity"] == "normal", timeout=6)
+                      and self.state_of(mid)["rules"].get("status") == "ok", timeout=6)
+        # fresh observation is still required after the authorization-denied
+        # rule generation, so severity must not jump back to normal while paused
+        self.assertNotEqual(self.state_of(mid)["severity"], "normal")
         moved = self.case / "paused_rules.moved.json"
         rules.rename(moved)
         self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "missing"
