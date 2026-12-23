@@ -2653,9 +2653,9 @@ def cmd_show(args, cfg):
         if cr["status"] == "matched":
             print("   result: " + truncate_text(cr["result"], 8000))
         elif cr["status"] == "missing":
-            print("   result: （结果缺失：" + (cr.get("message") or "未找到关联 result 事件") + "）")
+            print("   result: （" + (cr.get("message") or "结果缺失：未找到关联 result 事件") + "）")
         else:
-            print("   result: （关联不确定：" + (cr.get("message") or "无法确认该结果所属调用") + "）")
+            print("   result: （" + (cr.get("message") or "关联不确定：无法确认该结果所属调用") + "）")
     for ur in aligned["unassigned_results"]:
         label = f"结果 {ur['index'] + 1}"
         if ur.get("call_id"):
@@ -2871,58 +2871,72 @@ def run_doctor(args):
     else:
         add("python", "FAIL", f"Python 3.10+ required, got {pyver}")
 
+    cfg = None
+    cfg_valid = False
     try:
+        config_present = CONFIG_PATH.exists()
         cfg = load_config()
-        add("config", "PASS", f"{CONFIG_PATH} parsed and validated")
+        cfg_valid = True
+        if config_present:
+            add("config", "PASS", f"{CONFIG_PATH} parsed and validated")
+        else:
+            add("config", "PASS", f"{CONFIG_PATH} not found; using defaults")
     except WorkerError as e:
         add("config", "FAIL", e.message)
-        cfg = dict(DEFAULT_CONFIG)
-        cfg["deny_paths"] = list(DEFAULT_DENY_PATHS)
-        cfg["deny_name_globs"] = list(DEFAULT_DENY_NAME_GLOBS)
 
     binary = None
-    try:
-        binary = find_claude_binary(cfg)
-        add("binary", "PASS", binary)
-        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
-        ver = (v.stdout.strip() or v.stderr.strip())
-        add("claude_version", "PASS" if ver else "FAIL", ver or "no version output")
-        help_run = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=30)
-        help_text = help_run.stdout + help_run.stderr
-        missing = [f for f in REQUIRED_CLI_FLAGS if f not in help_text]
-        if missing:
-            add("cli_flags", "FAIL", f"missing CLI flags: {missing}")
-        else:
-            add("cli_flags", "PASS", f"required flags present ({len(REQUIRED_CLI_FLAGS)})")
-    except Exception as e:
-        add("binary", "FAIL", str(e))
+    if cfg_valid:
+        try:
+            binary = find_claude_binary(cfg)
+            add("binary", "PASS", binary)
+            v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+            ver = (v.stdout.strip() or v.stderr.strip())
+            add("claude_version", "PASS" if ver else "FAIL", ver or "no version output")
+            help_run = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=30)
+            help_text = help_run.stdout + help_run.stderr
+            missing = [f for f in REQUIRED_CLI_FLAGS if f not in help_text]
+            if missing:
+                add("cli_flags", "FAIL", f"missing CLI flags: {missing}")
+            else:
+                add("cli_flags", "PASS", f"required flags present ({len(REQUIRED_CLI_FLAGS)})")
+        except Exception as e:
+            add("binary", "FAIL", str(e))
 
-    roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
-    bad_roots = [r for r in roots if not os.path.isdir(r)]
-    add("allowed_roots", "FAIL" if bad_roots else "PASS",
-        f"missing: {bad_roots}" if bad_roots else f"{len(roots)} root(s) ok")
+        roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
+        bad_roots = [r for r in roots if not os.path.isdir(r)]
+        add("allowed_roots", "FAIL" if bad_roots else "PASS",
+            f"missing: {bad_roots}" if bad_roots else f"{len(roots)} root(s) ok")
 
-    try:
-        ensure_dirs()
-        harden_state_tree()
-        perms = check_state_permissions()
-        add("state_permissions", "FAIL" if perms else "PASS",
-            "; ".join(perms[:5]) if perms else f"{STATE_DIR} (700/600, owned)")
-    except Exception as e:
-        add("state_permissions", "FAIL", str(e))
+        try:
+            ensure_dirs()
+            harden_state_tree()
+            perms = check_state_permissions()
+            add("state_permissions", "FAIL" if perms else "PASS",
+                "; ".join(perms[:5]) if perms else f"{STATE_DIR} (700/600, owned)")
+        except Exception as e:
+            add("state_permissions", "FAIL", str(e))
 
-    add("readonly_default", "PASS" if cfg.get("allow_write") is False else "WARN",
-        f"allow_write={cfg.get('allow_write')!r}")
-    add("concurrency", "PASS",
-        f"max_concurrent={cfg.get('max_concurrent')} queue_timeout_s={cfg.get('queue_timeout_s')}")
-    add("timeouts", "PASS",
-        f"total_timeout_s={cfg.get('total_timeout_s')} stall_timeout_s={cfg.get('stall_timeout_s')}")
+        add("readonly_default", "PASS" if cfg.get("allow_write") is False else "WARN",
+            f"allow_write={cfg.get('allow_write')!r}")
+        add("concurrency", "PASS",
+            f"max_concurrent={cfg.get('max_concurrent')} queue_timeout_s={cfg.get('queue_timeout_s')}")
+        add("timeouts", "PASS",
+            f"total_timeout_s={cfg.get('total_timeout_s')} stall_timeout_s={cfg.get('stall_timeout_s')}")
+    else:
+        add("binary", "WARN", "skipped: invalid config")
+        add("allowed_roots", "WARN", "skipped: invalid config")
+        add("state_permissions", "WARN", "skipped: invalid config (no state changes)")
+        add("readonly_default", "WARN", "skipped: invalid config")
+        add("concurrency", "WARN", "skipped: invalid config")
+        add("timeouts", "WARN", "skipped: invalid config")
 
     for c in _check_skills():
         checks.append(c)
 
     probe_info = None
-    if args.no_probe:
+    if not cfg_valid:
+        add("probe", "WARN", "skipped: invalid config")
+    elif args.no_probe:
         add("probe", "PASS" if binary else "WARN", "skipped (--no-probe)")
     elif binary:
         probe_info = _probe(cfg, binary, timeout)
