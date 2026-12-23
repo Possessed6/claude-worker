@@ -30,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
@@ -162,6 +162,26 @@ def iso_now():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+def sanitize_json_value(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_value(v) for v in value]
+    return value
+
+
+def dumps_json(obj, **kwargs):
+    kwargs.setdefault("ensure_ascii", False)
+    kwargs["allow_nan"] = False
+    try:
+        return json.dumps(sanitize_json_value(obj), **kwargs)
+    except (TypeError, ValueError) as e:
+        return json.dumps({"serialization_error": f"{type(e).__name__}: {e}"},
+                          ensure_ascii=False)
+
+
 # ---------------------------------------------------------------- config
 
 def _strip_inline_comment(line):
@@ -199,9 +219,18 @@ def _parse_scalar(raw):
     if s == "false":
         return False
     if re.fullmatch(r"[+-]?\d+", s):
-        return int(s)
+        try:
+            return int(s)
+        except ValueError as e:
+            raise ValueError(f"invalid integer {s[:40]!r}: {e}")
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
-        return float(s)
+        try:
+            val = float(s)
+        except (ValueError, OverflowError) as e:
+            raise ValueError(f"invalid number {s!r}: {e}")
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite number {s!r} is not allowed")
+        return val
     if s.startswith('"'):
         if not s.endswith('"') or len(s) < 2:
             raise ValueError("unterminated double-quoted string")
@@ -313,20 +342,34 @@ def _validate_config_values(values, lines):
         elif key in INT_KEYS:
             if type(v) is not int:
                 errors.append(f"line {line}: {key}: expected integer, got {type(v).__name__} {v!r}")
-            elif key == "max_concurrent" and v < 0:
-                errors.append(f"line {line}: {key}: must be >= 0")
-            elif key == "max_depth" and v < 1:
-                errors.append(f"line {line}: {key}: must be >= 1")
-            elif key in ("event_str_max_chars", "event_line_max_kb", "transcript_tool_result_max_kb") and v < 1:
-                errors.append(f"line {line}: {key}: must be >= 1")
+            else:
+                try:
+                    fv = float(v)
+                except (OverflowError, ValueError):
+                    fv = None
+                if fv is None or not math.isfinite(fv):
+                    errors.append(f"line {line}: {key}: integer is too large (must convert to a finite number)")
+                elif key == "max_concurrent" and v < 0:
+                    errors.append(f"line {line}: {key}: must be >= 0")
+                elif key == "max_depth" and v < 1:
+                    errors.append(f"line {line}: {key}: must be >= 1")
+                elif key in ("event_str_max_chars", "event_line_max_kb", "transcript_tool_result_max_kb") and v < 1:
+                    errors.append(f"line {line}: {key}: must be >= 1")
         elif key in NUM_KEYS:
             if type(v) not in (int, float):
                 errors.append(f"line {line}: {key}: expected number, got {type(v).__name__} {v!r}")
-            elif key == "default_budget_usd":
-                if v < 0:
-                    errors.append(f"line {line}: {key}: must be >= 0")
-            elif v <= 0:
-                errors.append(f"line {line}: {key}: must be > 0")
+            else:
+                try:
+                    fv = float(v)
+                except (OverflowError, ValueError):
+                    fv = None
+                if fv is None or not math.isfinite(fv):
+                    errors.append(f"line {line}: {key}: must be a finite number, got {v!r}")
+                elif key == "default_budget_usd":
+                    if fv < 0:
+                        errors.append(f"line {line}: {key}: must be >= 0")
+                elif fv <= 0:
+                    errors.append(f"line {line}: {key}: must be > 0")
         elif key in STR_KEYS:
             if type(v) is not str:
                 errors.append(f"line {line}: {key}: expected string, got {type(v).__name__} {v!r}")
