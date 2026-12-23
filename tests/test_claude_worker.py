@@ -4325,6 +4325,93 @@ class TestMonitor(Base):
         self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
 
 
+    def test_combined_faults_keep_critical_and_four_dimensions_separate(self):
+        rules = self.case / "combo_rules.json"
+        rules.write_text(json.dumps({"version": "combo-1", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -0.01, "max": 0.01, "severity": "abnormal"}]}),
+            encoding="utf-8")
+        la = self.case / "combo_a.log"
+        lb = self.case / "combo_b.log"
+        header = "Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+        la.write_text(header + "energy = 0.001\n", encoding="utf-8")
+        lb.write_text(header + "energy = 0.002\n", encoding="utf-8")
+        base_cfg = (f'binary = "{FAKE}"\nmax_concurrent = 4\nqueue_timeout_s = 5\n'
+                    'total_timeout_s = 10\nstall_timeout_s = 5\n')
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        mid = "m-combo"
+        r, d = self.mon("start", "--id", mid, "--cwd", str(self.case),
+                        "--log", str(la), "--log", str(lb), "--rules", str(rules),
+                        "--interval-s", "0.06", "--report-interval-s", "20",
+                        "--control-poll-s", "0.03", "--duration-s", "30")
+        self.assertEqual(r.returncode, 0, d)
+        self._monitor_cleanup.append((self.state, mid))
+        self.wait_for(lambda: self.state_of(mid)["severity"] == "normal"
+                      and self.state_of(mid)["rules"].get("status") == "ok")
+        # Combined faults while paused: tail fatal, rotated log moved away, rules missing
+        self.mon("pause", mid, "--json")
+        self.append_bytes(la, "FOAM FATAL ERROR: combined tail\n")
+        self.append_bytes(lb, "energy = 0.8\n")
+        os.rename(lb, self.outside / "combo_b_moved.log")
+        lb.write_text(header, encoding="utf-8")
+        rules_moved = self.case / "combo_rules.moved.json"
+        rules.rename(rules_moved)
+        self.mon("resume", mid, "--json")
+        self.wait_for(lambda: any(a["kind"] == "fatal_error"
+                                  for a in self.state_of(mid)["anomalies"])
+                      and any(g["kind"] == "rotated_tail_unavailable"
+                              for g in self.state_of(mid)["gaps"])
+                      and any(g["kind"] == "rules_missing"
+                              for g in self.state_of(mid)["gaps"]), timeout=8)
+        st = self.state_of(mid)
+        self.assertEqual(st["severity"], "critical")
+        self.assertEqual(st["coverage_credibility"], "incomplete")
+        self.assertEqual(st["simulation_status"], "running")
+        self.assertEqual(st["status"], "running")
+        self.assertTrue(st["rules_observation"]["required"])
+        self.assertFalse(st["rules_observation"]["complete"])
+        fatal = [a for a in st["anomalies"] if a["kind"] == "fatal_error"][0]
+        self.assertEqual(fatal["severity"], "critical")
+        r, rep = self.mon("report", mid, "--full", "--json")
+        self.assertEqual(rep["severity"], "critical")
+        self.assertEqual(rep["coverage"]["credibility"], "incomplete")
+        self.assertEqual(rep["simulation"]["status"], "running")
+        self.assertTrue(any("rules_unavailable" in u for u in rep["unknowns"]))
+        self.assertTrue(any("unrecovered_log_gaps" in u for u in rep["unknowns"]))
+        self.assertTrue(any(a["kind"] == "fatal_error" and a["severity"] == "critical"
+                            for a in rep["anomalies"]))
+        # Revoke authorization while running: reads stop, prior critical evidence stays
+        self.cfg_path.write_text(f'allowed_roots = ["{self.outside}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is False,
+                      timeout=6)
+        lines_frozen = self.state_of(mid)["lines_read_total"]
+        self.append_bytes(la, "\nenergy = 0.001\n")
+        time.sleep(0.3)
+        st2 = self.state_of(mid)
+        self.assertEqual(st2["lines_read_total"], lines_frozen)
+        self.assertEqual(st2["data_status"], "unauthorized")
+        self.assertEqual(st2["severity"], "critical")
+        # Restore authorization and rules, append fresh observations in both sources
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        rules_moved.rename(rules)
+        self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is True,
+                      timeout=6)
+        self.append_bytes(lb, "energy = 0.002\n")
+        self.wait_for(lambda: any(m["rule"] == "energy" for m in
+                                  self.state_of(mid)["rules_observation"]["missing_observations"]),
+                      timeout=6)
+        # New generation B still needs fresh observation until its appended line is read
+        self.wait_for(lambda: not self.state_of(mid)["rules_observation"]["missing_observations"],
+                      timeout=8)
+        st3 = self.state_of(mid)
+        self.assertEqual(st3["severity"], "critical")
+        self.assertTrue(any(a["kind"] == "fatal_error" for a in st3["anomalies"]))
+        self.assertEqual(st3["coverage_credibility"], "incomplete")
+        self.mon("stop", mid, "--wait", "5", "--json")
+
     def test_p0_1_bounded_end_drain_tail_pid_backlog_restart_and_multi_source(self):
         # first 32-byte block ends exactly after End; a later block has FATAL
         first = "p" * 16 + "\n" + "Time = 1.0\nEnd\n"
@@ -5062,6 +5149,42 @@ class TestMonitor(Base):
         self.assertEqual(st3["model_requests"], 1)
         self.assertGreaterEqual(st3["model_cost_usd_total"], 0.001)
         self.mon("stop", mid3, "--wait", "5", "--json")
+        # Model timeout: isolated slow binary; monitoring continues and error recorded
+        slow_bin = self.home / "slow_fake_claude.sh"
+        slow_bin.write_text("#!/bin/sh\nsleep 3\n", encoding="utf-8")
+        slow_bin.chmod(0o755)
+        self.write_config(binary=f'"{slow_bin}"')
+        log4 = self.case / "sched_timeout.log"
+        log4.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        mid4 = "m-sched-timeout"
+        self.start_mon(mid4, log4, "--model-analysis", "--max-model-requests", "1",
+                       "--model-timeout-s", "0.25", interval="0.10",
+                       report_interval="0.15", control="0.03")
+        self.wait_for(lambda: self.state_of(mid4)["model_errors"] >= 1, timeout=10)
+        st4 = self.state_of(mid4)
+        self.assertEqual(st4["model_requests"], 1)
+        self.assertEqual(st4["status"], "running")
+        self.assertIn("model_analyses", st4)
+        self.assertFalse(st4["model_analyses"][0]["ok"])
+        self.wait_for(lambda: self.state_of(mid4)["checks"] >= 2, timeout=6)
+        self.mon("stop", mid4, "--wait", "5", "--json")
+        # Missing binary: scheduled model request fails cleanly, monitoring continues
+        self.write_config(binary=f'"{self.case / "missing_claude_binary"}"')
+        log5 = self.case / "sched_missing_bin.log"
+        log5.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        mid5 = "m-sched-missing-bin"
+        self.start_mon(mid5, log5, "--model-analysis", "--max-model-requests", "1",
+                       "--model-timeout-s", "2", interval="0.10",
+                       report_interval="0.15", control="0.03")
+        self.wait_for(lambda: self.state_of(mid5)["model_errors"] >= 1, timeout=8)
+        st5 = self.state_of(mid5)
+        self.assertEqual(st5["model_requests"], 1)
+        self.assertEqual(st5["status"], "running")
+        self.assertFalse(st5["model_analyses"][0]["ok"])
+        self.mon("stop", mid5, "--wait", "5", "--json")
+        self.write_config()
 
     def test_general_research_workflows_offline_contracts(self):
         # Orchestration-level workflow checks with fake CLI only; this does NOT
