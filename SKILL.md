@@ -167,6 +167,27 @@ else:
 - **停止与安全**：`monitor stop` 只停止监测 daemon 并写最终报告，绝不向求解器 pid 发信号；`--force` 也只对已验证 cmdline 的 monitor daemon 发 SIGTERM。监测器不允许运行/编译/修改/终止真实求解器，不允许修改生产配置、crontab、已有审计状态；`--model-analysis` 关闭时没有任何模型请求，不读取真实凭据/API key/私钥/个人敏感设置。
 - **正常/异常结束**：只有所有来源当前代际出现正常结束标记（默认 OpenFOAM `End`，可用 `--end-pattern` 覆盖）且排空完成后才写正常结束最终报告并退出；`--pid` 消失且未见正常结束标记时先排空积压再记 `process_exit`/`abnormal_exit` 最终报告；没有 `--pid` 时无法观测进程异常退出，报告会明确这一限制。监测异常/模型异常与仿真异常分开记录，不把监测失败误报成仿真失败。
 
+## 通用科研协作示例（v1.4.0，CFD 仅为领域示例）
+
+```bash
+# 本地文献比较：保留冲突、位置与适用条件（页码/章节/公式或行号）
+/home/mhr23/.local/bin/claude-worker run --cwd /path/to/papers --caller codex --timeout 600 \
+  "只读比较本地材料中关于 <模型/参数> 的定义、假设与适用条件，逐项给页码/公式或行号，保留冲突，不补外部引用。"
+
+# 理论推导 / 量纲检查（纯理论免填目录模板；仍使用 allowed_roots 内合法 cwd）
+/home/mhr23/.local/bin/claude-worker run --cwd /path/to/allowed_dir --caller claude-code --timeout 600 \
+  "只读检查该推导的前提、符号单位、量纲、极限情形、反例与可检验预测；该目录仅作合法工作目录，无需检查其中文件。"
+
+# 数据质量 / 实验设计 / 论文审稿 / 竞争性假设 / 项目整理（按需加载工作流模板）
+/home/mhr23/.local/bin/claude-worker run --cwd /path/to/project --caller codex --timeout 900 \
+  "只读审查数据集缺失、异常极值与单位口径（字段/样本/行号）；不要插值补数，区分事实/推断/假设/未知。"
+
+# 多轮追问复用 session；独立调查可不提供主 Agent 倾向
+/home/mhr23/.local/bin/claude-worker resume <session_id> "复核不支持结论的证据、遗漏变量与最小判别数据；只读。"
+```
+
+详细任务检查表见 `references/research-workflows.md`；监测规则/四维报告/限制见 `references/cfd-monitoring.md`。不设固定 Worker 人数、报告字数或委派比例。
+
 ## 同步阻塞与宿主超时（重要）
 
 `run` / `resume` 是**同步阻塞**调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须：
