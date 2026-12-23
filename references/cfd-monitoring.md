@@ -41,7 +41,7 @@
 
 ### 3.4 多匹配与多 rank（P0-4）
 
-- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；单行多匹配且无 unit 时保留列/匹配位置扩展（`col:N`）；单匹配且无 unit 时归入 `by_unit.default`，不按行前缀列位置碎片化。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。多来源时逐来源 `metrics_by_source` 完整保留；顶层聚合指标的 `by_unit` 会跨来源合并 count/min/max/last 并保留 unit 内 `by_source`，聚合的 ratios/trend/recent/non_monotonic/unchanged_samples（尾部连续相等次数，与单来源口径一致）与 `source="multi"` 由合并结果重新计算，不同来源不相互抵消。
+- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；单行多匹配且无 unit 时保留列/匹配位置扩展（`col:N`）；单匹配且无 unit 时归入 `by_unit.default`，不按行前缀列位置碎片化。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。多来源时逐来源 `metrics_by_source` 完整保留；顶层聚合指标的 `by_unit` 会跨来源合并 count/min/max/last 并保留 unit 内 `by_source`，聚合的 ratios/trend/recent/non_monotonic/unchanged_samples 与 `source="multi"` 由合并结果重新计算，不同来源不相互抵消。边界说明：聚合 `unchanged_samples` 在合并后的 `recent` 窗口（最多 8 个样本）内按尾部连续相等计算（窗口内与单来源流式口径一致；单来源对全部流式样本计数）；`recent` 按秒级 `at` 字符串排序，同一秒跨来源的先后依赖 `by_source` 插入顺序，逐源完整统计始终保存在 `metrics_by_source`/`by_source`。
 - 同一行不同 unit 的异常不会相互抵消或覆盖恢复；异常记录保留 `source`、`source_unit`、`column`、`match_index`、`generation`、`rule_generation`、`rule_version`、`evidence_path`、行号/字节偏移/数值/单位。恢复仅匹配同 source、同文件代际、同规则代际、同 unit。
 
 ### 3.5 来源/代际隔离（P1-3）
