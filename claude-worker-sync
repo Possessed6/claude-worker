@@ -7,6 +7,7 @@ set -uo pipefail
 # cron gives a minimal environment
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export HOME="${HOME:-/root}"
+export GIT_TERMINAL_PROMPT=0
 
 # Optional local environment (proxy settings, etc.); never tracked in git.
 if [ -f "$HOME/.config/claude-worker/sync.env" ]; then
