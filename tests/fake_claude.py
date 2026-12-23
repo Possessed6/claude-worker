@@ -134,6 +134,12 @@ def main():
         return 0
     if "MODE_ERROR" in prompt:
         return result("boom", is_error=True, exit_code=1)
+    if "MODE_BADNUM" in prompt:
+        emit({"type": "result", "subtype": "success", "is_error": False,
+              "result": "OK", "session_id": sid,
+              "usage": {"input_tokens": float("nan"), "output_tokens": float("inf")},
+              "total_cost_usd": float("inf"), "num_turns": 1, "duration_ms": 5})
+        return 0
     if "MODE_SLEEP:" in prompt:
         sec = float(prompt.split("MODE_SLEEP:", 1)[1].split()[0])
         end = time.time() + sec

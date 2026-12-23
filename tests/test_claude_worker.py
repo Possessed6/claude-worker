@@ -802,6 +802,301 @@ class TestCallIntegration(Base):
         self.assertEqual(self.parse(r)["error_code"], "AUDIT_ERROR")
         self.assertEqual(self.fake_entries(), [])
 
+    def test_dry_run_rejects_invalid_state_subdirs(self):
+        def strict_json(s):
+            def bad(x):
+                raise ValueError(f"non-finite JSON constant: {x}")
+            return json.loads(s, parse_constant=bad)
+
+        def snapshot(root):
+            items = {}
+
+            def rec(p):
+                st = os.lstat(p)
+                key = str(p)
+                if stat.S_ISLNK(st.st_mode):
+                    items[key] = ("link", os.readlink(p), stat.S_IMODE(st.st_mode),
+                                  st.st_mtime_ns)
+                elif stat.S_ISDIR(st.st_mode):
+                    items[key] = ("dir", stat.S_IMODE(st.st_mode), st.st_mtime_ns)
+                    for name in sorted(os.listdir(p)):
+                        rec(os.path.join(p, name))
+                else:
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    items[key] = ("file", stat.S_IMODE(st.st_mode), st.st_mtime_ns, data)
+
+            if os.path.lexists(str(root)):
+                rec(str(root))
+            return items
+
+        for idx, sub in enumerate(("events", "transcripts", "sessions", "locks", "slots")):
+            with self.subTest(kind="regular_file", sub=sub):
+                st = self.home / f"bad-subdir-file-{idx}"
+                st.mkdir(parents=True)
+                os.chmod(st, 0o700)
+                bad_path = st / sub
+                bad_path.write_text("occupied")
+                before = snapshot(st)
+                env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+                r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"],
+                                env_extra=env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertFalse(d["ok"])
+                self.assertTrue(d["is_error"])
+                self.assertTrue(d["dry_run"])
+                self.assertEqual(d["error_code"], "AUDIT_ERROR")
+                self.assertIn(str(bad_path), d["error"])
+                self.assertIn("not a directory", d["error"])
+                self.assertEqual(snapshot(st), before)
+                self.assertEqual(self.fake_entries(), [])
+                r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d2 = strict_json(r.stdout)
+                self.assertFalse(d2["ok"])
+                self.assertTrue(d2["is_error"])
+                self.assertEqual(d2["error_code"], "AUDIT_ERROR")
+                self.assertIn(str(bad_path), d2["error"])
+                self.assertEqual(self.fake_entries(), [])
+                self.assertEqual(snapshot(st), before)
+
+        with self.subTest(kind="symlink_subdir"):
+            st = self.home / "bad-subdir-link"
+            st.mkdir()
+            os.chmod(st, 0o700)
+            bad_path = st / "events"
+            os.symlink(str(self.dirA), str(bad_path))
+            before = snapshot(st)
+            env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+            r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"],
+                            env_extra=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            d = strict_json(r.stdout)
+            self.assertFalse(d["ok"])
+            self.assertTrue(d["is_error"])
+            self.assertTrue(d["dry_run"])
+            self.assertEqual(d["error_code"], "AUDIT_ERROR")
+            self.assertIn(str(bad_path), d["error"])
+            self.assertIn("symlink", d["error"])
+            self.assertEqual(snapshot(st), before)
+            self.assertEqual(self.fake_entries(), [])
+            r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            d2 = strict_json(r.stdout)
+            self.assertEqual(d2["error_code"], "AUDIT_ERROR")
+            self.assertIn(str(bad_path), d2["error"])
+            self.assertEqual(self.fake_entries(), [])
+
+        with self.subTest(kind="fixed_file_directory"):
+            st = self.home / "bad-calls-file"
+            st.mkdir()
+            os.chmod(st, 0o700)
+            bad_path = st / "calls.jsonl"
+            bad_path.mkdir()
+            before = snapshot(st)
+            env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+            r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"],
+                            env_extra=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            d = strict_json(r.stdout)
+            self.assertEqual(d["error_code"], "AUDIT_ERROR")
+            self.assertIn(str(bad_path), d["error"])
+            self.assertIn("regular file", d["error"])
+            self.assertEqual(snapshot(st), before)
+            r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            d2 = strict_json(r.stdout)
+            self.assertEqual(d2["error_code"], "AUDIT_ERROR")
+            self.assertIn(str(bad_path), d2["error"])
+            self.assertEqual(self.fake_entries(), [])
+
+        with self.subTest(kind="missing_dirs_dry_run_then_normal"):
+            st = self.home / "missing-subdirs"
+            st.mkdir()
+            os.chmod(st, 0o700)
+            before = snapshot(st)
+            env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+            r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"],
+                            env_extra=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            d = strict_json(r.stdout)
+            self.assertTrue(d["ok"])
+            self.assertTrue(d["dry_run"])
+            self.assertTrue(d["state"]["exists"])
+            self.assertEqual(d["state"]["permission_problems"], [])
+            self.assertEqual(snapshot(st), before)
+            self.assertEqual(self.fake_entries(), [])
+            st2 = self.home / "missing-root"
+            env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+            r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:created"], env_extra=env2)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            d = strict_json(r.stdout)
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["result"], "created")
+            for name in ("events", "transcripts", "sessions", "locks", "slots"):
+                self.assertEqual(stat.S_IMODE((st2 / name).stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((st2 / "calls.jsonl").stat().st_mode), 0o600)
+
+    def test_dry_run_permission_classification(self):
+        def strict_json(s):
+            def bad(x):
+                raise ValueError(f"non-finite JSON constant: {x}")
+            return json.loads(s, parse_constant=bad)
+
+        weird = self.home / "state too open 空格-ü"
+        weird.mkdir(parents=True)
+        os.chmod(weird, 0o755)
+        env = {"CLAUDE_WORKER_STATE_DIR": str(weird)}
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["dry_run"])
+        self.assertTrue(d["state"]["exists"])
+        self.assertTrue(any("too open" in p and str(weird) in p
+                            for p in d["state"]["permission_problems"]))
+        self.assertEqual(stat.S_IMODE(weird.stat().st_mode), 0o755)
+        self.assertEqual(sorted(x.name for x in weird.iterdir()), [])
+        self.assertEqual(self.fake_entries(), [])
+
+        evil = weird / "evil-link"
+        os.symlink(str(self.dirA), str(evil))
+        before_mode = stat.S_IMODE(weird.stat().st_mode)
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["is_error"])
+        self.assertTrue(d["dry_run"])
+        self.assertEqual(d["error_code"], "AUDIT_ERROR")
+        self.assertIn("symlink", d["error"])
+        self.assertIn(str(evil), d["error"])
+        self.assertEqual(stat.S_IMODE(weird.stat().st_mode), before_mode)
+        self.assertEqual(self.fake_entries(), [])
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d2 = strict_json(r.stdout)
+        self.assertEqual(d2["error_code"], "AUDIT_ERROR")
+        self.assertIn(str(evil), d2["error"])
+        self.assertEqual(self.fake_entries(), [])
+
+        m = load_module(self.home, state=weird)
+        inspected = m.inspect_state_tree()
+        self.assertTrue(any(x["code"] == "symlink" for x in inspected["errors"]))
+        self.assertTrue(any(x["code"] == "permissions_too_open" for x in inspected["warnings"]))
+        self.assertTrue(all(x["severity"] == "error" for x in inspected["errors"]))
+        self.assertTrue(all(x["severity"] == "warning" for x in inspected["warnings"]))
+
+        # fatal problem without any permission warning, despite path containing "too open"
+        st2 = self.home / "perm-too open-no-warning"
+        st2.mkdir()
+        os.chmod(st2, 0o700)
+        link2 = st2 / "link"
+        os.symlink(str(self.dirA), str(link2))
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertEqual(d["error_code"], "AUDIT_ERROR")
+        self.assertIn("symlink", d["error"])
+        self.assertIn(str(link2), d["error"])
+        self.assertEqual(self.fake_entries(), [])
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(strict_json(r.stdout)["error_code"], "AUDIT_ERROR")
+        self.assertEqual(self.fake_entries(), [])
+
+        # clean tree whose path contains "too open": no false warnings or errors
+        st3 = self.home / "fine too open"
+        st3.mkdir()
+        os.chmod(st3, 0o700)
+        env3 = {"CLAUDE_WORKER_STATE_DIR": str(st3)}
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env3)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["state"]["permission_problems"], [])
+        self.assertEqual(self.fake_entries(), [])
+
+    def test_config_numeric_overflow(self):
+        def strict_json(s):
+            def bad(x):
+                raise ValueError(f"non-finite JSON constant: {x}")
+            return json.loads(s, parse_constant=bad)
+
+        base = f'allowed_roots = ["{self.root}"]\nbinary = "{FAKE}"\n'
+        for key in ("queue_timeout_s", "total_timeout_s", "stall_timeout_s",
+                    "default_budget_usd", "events_total_cap_mb",
+                    "transcripts_total_cap_mb", "calls_index_cap_mb",
+                    "session_events_cap_mb", "transcript_max_mb"):
+            with self.subTest(kind="overflow", key=key):
+                self.cfg_path.write_text(base + f"{key} = 1.0e999\n", encoding="utf-8")
+                r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertFalse(d["ok"])
+                self.assertTrue(d["is_error"])
+                self.assertTrue(d["dry_run"])
+                self.assertEqual(d["error_code"], "INVALID_CONFIG")
+                self.assertIn(key, d["error"])
+                self.assertIn("line 3", d["error"])
+                self.assertIn("finite", d["error"])
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(self.state.exists())
+
+        extra_cases = {
+            "nan_text": (base + "total_timeout_s = nan\n", "total_timeout_s", "line 3"),
+            "inf_text": (base + "stall_timeout_s = inf\n", "stall_timeout_s", "line 3"),
+            "quoted_nan": (base + 'stall_timeout_s = "nan"\n', "stall_timeout_s", "line 3"),
+            "bool_numeric": (base + "total_timeout_s = true\n", "total_timeout_s", "line 3"),
+            "huge_int_num": (base + "total_timeout_s = " + "9" * 400 + "\n",
+                             "total_timeout_s", "line 3"),
+            "huge_int_parse": (base + "queue_timeout_s = " + "9" * 5000 + "\n",
+                               "queue_timeout_s", "line 3"),
+            "huge_int_key": (base + "max_concurrent = " + "9" * 400 + "\n",
+                             "max_concurrent", "line 3"),
+        }
+        for name, (text, key, line) in extra_cases.items():
+            with self.subTest(kind=name):
+                self.cfg_path.write_text(text, encoding="utf-8")
+                r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertFalse(d["ok"])
+                self.assertTrue(d["is_error"])
+                self.assertEqual(d["error_code"], "INVALID_CONFIG")
+                self.assertIn(key, d["error"])
+                self.assertIn(line, d["error"])
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(self.state.exists())
+
+        self.write_config(total_timeout_s="5.5", queue_timeout_s="3",
+                          default_budget_usd="0")
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["would_run"]["total_timeout_s"], 5.5)
+        self.assertEqual(d["would_run"]["budget_usd"], 0.0)
+        self.assertEqual(self.fake_entries(), [])
+
+        self.write_config()
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "MODE_BADNUM"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["result"], "OK")
+        self.assertIsNone(d["total_cost_usd"])
+        self.assertIsNone(d["usage"]["input_tokens"])
+        recs = [strict_json(x) for x in
+                (self.state / "calls.jsonl").read_text().splitlines() if x.strip()]
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(recs[0]["ok"])
+        self.assertIsNone(recs[0]["total_cost_usd"])
+        for line in Path(d["events"]).read_text().splitlines():
+            strict_json(line)
+
     def test_nonfinite_and_negative_cli_values(self):
         def strict_json(s):
             def bad(x):
@@ -1242,6 +1537,63 @@ class TestDoctor(Base):
         self.assertEqual(sc["status"], "WARN")
         self.assertEqual(d["overall"], "WARN")
         self.assertEqual(r.returncode, 0)
+
+    def test_doctor_invalid_timeout(self):
+        def strict_json(s):
+            def bad(x):
+                raise ValueError(f"non-finite JSON constant: {x}")
+            return json.loads(s, parse_constant=bad)
+
+        for value in ("-1", "0", "nan", "inf", "-inf", "1e999"):
+            with self.subTest(invalid=value):
+                r = self.run_cw(["doctor", "--json", "--timeout", value])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertFalse(d["ok"])
+                self.assertTrue(d["is_error"])
+                self.assertEqual(d["error_code"], "INVALID_ARGS")
+                self.assertIn("--timeout", d["error"])
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(self.state.exists())
+
+                r = self.run_cw(["doctor", "--no-probe", "--json", "--timeout", value])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertEqual(d["error_code"], "INVALID_ARGS")
+                self.assertIn("--timeout", d["error"])
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(self.state.exists())
+
+                r = self.run_cw(["doctor", "--no-probe", "--timeout", value])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.strip(), "")
+                self.assertIn("--timeout", r.stderr)
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(self.state.exists())
+
+        self.make_skills()
+        for value in ("0.5", "10"):
+            with self.subTest(valid=value):
+                r = self.run_cw(["doctor", "--no-probe", "--json", "--timeout", value])
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertEqual(d["overall"], "PASS")
+                names = {c["name"]: c["status"] for c in d["checks"]}
+                self.assertEqual(names["config"], "PASS")
+                self.assertEqual(names["binary"], "PASS")
+                self.assertEqual(names["cli_flags"], "PASS")
+                self.assertEqual(names["state_permissions"], "PASS")
+                self.assertEqual(names["probe"], "PASS")
+                probe = [c for c in d["checks"] if c["name"] == "probe"][0]
+                self.assertIn("skipped", probe["message"])
+                self.assertNotIn("probe", d)
+                for entry in self.fake_entries():
+                    self.assertIn(entry.get("mode"), ("version", "help"))
+        r = self.run_cw(["doctor", "--no-probe", "--timeout", "10"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("doctor: PASS", r.stdout)
+        for entry in self.fake_entries():
+            self.assertIn(entry.get("mode"), ("version", "help"))
 
 
 if __name__ == "__main__":
