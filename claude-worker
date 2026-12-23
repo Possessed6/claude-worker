@@ -7,6 +7,7 @@ Python 3 standard library only (3.10+).
 
 import argparse
 import contextlib
+import copy
 import datetime
 import fcntl
 import fnmatch
@@ -4270,6 +4271,13 @@ MONITOR_SEVERITY_RANK = {"normal": 0, "note": 1, "unknown": 1, "abnormal": 2, "c
 MONITOR_ANOMALY_SEVERITIES = ("note", "abnormal", "critical")
 MONITOR_STOP_STATUSES = ("normal", "note", "unknown", "abnormal", "critical")
 MONITOR_END_PATTERN_DEFAULT = r"^\s*End\s*$"
+MONITOR_DRAIN_MAX_ROUNDS = 1024
+MONITOR_DRAIN_MAX_BYTES = 64 * 1024 * 1024
+MONITOR_DRAIN_MAX_SECONDS = 5.0
+MONITOR_CONTINUITY_WINDOW_BYTES = 128
+MONITOR_ROTATED_TAIL_MAX_ROUNDS = 1024
+MONITOR_ROTATED_TAIL_MAX_BYTES = 64 * 1024 * 1024
+MONITOR_RULES_SCHEMA_VERSION = 1
 MONITOR_FATAL_RE = re.compile(
     r"(?i)(?:FOAM\s+FATAL(?:\s+ERROR)?|\bFATAL\b|Floating point exception|"
     r"\bSIGFPE\b|segmentation fault|core dumped|out of memory|bad_alloc|"
@@ -4502,7 +4510,7 @@ def _monitor_load_state(root):
         raise WorkerError("INVALID_MONITOR_STATE", f"corrupt monitor state for {root.name}: {type(e).__name__}")
     if not isinstance(st, dict) or st.get("schema") != MONITOR_SCHEMA:
         raise WorkerError("INVALID_MONITOR_STATE", f"unsupported monitor state schema for {root.name}")
-    return st
+    return _monitor_upgrade_state(st)
 
 
 def _monitor_validate_number(value, name, allow_zero=False, integer=False):
@@ -4772,19 +4780,86 @@ def _monitor_build_spec_from_args(args, cfg, existing_spec=None):
     return spec
 
 
+def _monitor_default_fs(path):
+    return {
+        "path": path, "exists": False, "inode": None, "offset": 0, "line": 0,
+        "stream_line": 0, "generation": 0, "partial_b64": "",
+        "bytes_read": 0, "lines_read": 0, "unparsed_lines": 0,
+        "recognized_lines": 0, "read_errors": 0, "rotations": 0,
+        "truncations": 0, "rewrites": 0, "missing_since": None,
+        "last_read_at": None, "last_read_range": None, "read_ranges": [],
+        "log_mtime": None, "log_mtime_epoch": None, "log_size": None,
+        "metrics": {}, "metrics_generation": 0,
+        "physical_time": None, "iteration": None, "phase": None,
+        "time_rollbacks": 0,
+        "end_seen": False, "end_line": None, "end_offset": None,
+        "end_generation": None, "end_stream_line": None, "end_at": None,
+        "end_invalidated": False, "end_invalidations": 0,
+        "post_end_fatal": False, "tail_b64": "", "tail_len": 0,
+        "authorization_denied": False, "authorization_error": None,
+        "continuity_checked": False, "last_rewrite": None,
+        "last_rotated_tail": None,
+    }
+
+
+def _monitor_upgrade_fs(fs, path):
+    defaults = _monitor_default_fs(path)
+    for k, v in defaults.items():
+        if k not in fs:
+            fs[k] = copy.deepcopy(v)
+    fs["path"] = path
+    if not isinstance(fs.get("metrics"), dict):
+        fs["metrics"] = {}
+    return fs
+
+
+def _monitor_upgrade_state(state, spec=None):
+    if spec is None:
+        spec = state.get("spec") or {}
+    for p in (spec.get("logs") or []):
+        if p not in state.setdefault("files", {}):
+            state["files"][p] = _monitor_default_fs(p)
+        else:
+            _monitor_upgrade_fs(state["files"][p], p)
+    state.setdefault("metrics_by_source", {})
+    state.setdefault("historical_metrics", {})
+    state.setdefault("stale_rule_metrics", {})
+    state.setdefault("rules_generation", 0)
+    state.setdefault("run_segments", [])
+    state.setdefault("phase_history", [])
+    state.setdefault("anomalies", [])
+    state.setdefault("gaps", [])
+    state.setdefault("rule_metric_names", [])
+    state.setdefault("end_sources", [])
+    state.setdefault("sources_not_ended", list(spec.get("logs") or []))
+    state.setdefault("continuity_window_bytes", MONITOR_CONTINUITY_WINDOW_BYTES)
+    state.setdefault("drain_rounds_last", 0)
+    state.setdefault("drain_incomplete", False)
+    state.setdefault("drain_backlog_bytes", 0)
+    state.setdefault("coverage_credibility", "unknown")
+    state.setdefault("end_invalidations", 0)
+    state.setdefault("scheduler", {})
+    if "rules" not in state:
+        rp = spec.get("rules_path")
+        state["rules"] = {
+            "required": bool(rp), "path": rp, "status": "pending" if rp else "unconfigured",
+            "error": None, "sha256": None, "version": None, "version_id": None,
+            "mtime": None, "size": None, "checked_at": None, "loaded_at": None,
+            "generation": int(state.get("rules_generation", 0)),
+            "rule_names": list(state.get("rule_metric_names") or []),
+            "requirements": [], "last_known": None,
+        }
+    if "authorization" not in state:
+        state["authorization"] = {"ok": None, "checked_at": None, "errors": [],
+                                  "config_error": None, "sources": {}, "cwd": None,
+                                  "rules": None}
+    return state
+
+
 def _monitor_initial_state(spec):
     now = _monitor_now()
-    files = {}
-    for p in spec["logs"]:
-        files[p] = {
-            "path": p, "exists": False, "inode": None, "offset": 0, "line": 0,
-            "stream_line": 0, "generation": 0, "partial_b64": "",
-            "bytes_read": 0, "lines_read": 0, "unparsed_lines": 0,
-            "recognized_lines": 0, "read_errors": 0, "rotations": 0,
-            "truncations": 0, "missing_since": None, "last_read_at": None,
-            "last_read_range": None, "read_ranges": [],
-        }
-    return {
+    files = {p: _monitor_default_fs(p) for p in spec["logs"]}
+    state = {
         "schema": MONITOR_SCHEMA,
         "id": spec["id"],
         "name": spec["name"],
@@ -4809,6 +4884,23 @@ def _monitor_initial_state(spec):
         "anomaly_seq": 0,
         "anomalies": [],
         "metrics": {},
+        "metrics_by_source": {},
+        "historical_metrics": {},
+        "stale_rule_metrics": {},
+        "rules_generation": 0,
+        "rule_metric_names": [],
+        "rules": {
+            "required": bool(spec.get("rules_path")),
+            "path": spec.get("rules_path"),
+            "status": "pending" if spec.get("rules_path") else "unconfigured",
+            "error": None, "sha256": None, "version": None, "version_id": None,
+            "mtime": None, "size": None, "checked_at": None, "loaded_at": None,
+            "generation": 0, "rule_names": [], "requirements": [],
+            "last_known": None,
+        },
+        "authorization": {"ok": None, "checked_at": None, "errors": [],
+                          "config_error": None, "sources": {}, "cwd": None,
+                          "rules": None},
         "severity": "unknown",
         "data_status": "unknown",
         "simulation_status": "unknown",
@@ -4819,6 +4911,8 @@ def _monitor_initial_state(spec):
         "end_seen": False,
         "end_source": None,
         "end_line": None,
+        "end_sources": [],
+        "sources_not_ended": list(spec["logs"]),
         "pid_exited": False,
         "pid_exited_at": None,
         "stop_requested": False,
@@ -4845,11 +4939,21 @@ def _monitor_initial_state(spec):
         "model_time_total_s": 0.0,
         "model_errors": 0,
         "model_analyses": [],
+        "model_skipped": [],
         "alert_ledger": {},
         "last_severity_alert": None,
         "last_effective_status": "starting",
+        "run_segments": [],
+        "phase_history": [],
+        "end_invalidations": 0,
+        "drain_rounds_last": 0,
+        "drain_incomplete": False,
+        "drain_backlog_bytes": 0,
+        "coverage_credibility": "unknown",
+        "continuity_window_bytes": MONITOR_CONTINUITY_WINDOW_BYTES,
+        "scheduler": {},
     }
-
+    return state
 
 def _monitor_parse_token(tok):
     if not isinstance(tok, str):
@@ -4871,30 +4975,27 @@ def _monitor_safe_num(v):
     return None
 
 
-def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset,
-                          now, extra=None, generation=None):
-    if not isinstance(name, str) or not name:
-        return None
-    metrics = state.setdefault("metrics", {})
-    if name not in metrics and len(metrics) >= 500:
-        name = "_overflow"
-    value, parsed = _monitor_parse_token(raw_token)
-    m = metrics.setdefault(name, {
+def _monitor_new_metric_stat(name, unit):
+    return {
         "name": name, "count": 0, "finite_count": 0, "nonfinite_count": 0,
         "unit": unit, "unit_stated": unit is not None,
         "first": None, "last": None, "min": None, "max": None,
         "min_at": None, "max_at": None, "first_at": None, "last_at": None,
         "recent": [], "trend": "unknown", "non_monotonic": False,
         "unchanged_samples": 0, "invalid_count": 0,
-    })
+    }
+
+
+def _monitor_metric_stat_update(m, raw_token, at, unit, extra=None):
+    parsed, val = _monitor_parse_token(raw_token), None
+    value = None
+    if parsed[1]:
+        value = parsed[0]
     if unit is not None and m.get("unit") is None:
         m["unit"] = unit
         m["unit_stated"] = True
     m["count"] += 1
-    at = {"source": source, "line": line_no, "offset": offset, "at": _monitor_iso(now)}
-    if generation is not None:
-        at["generation"] = generation
-    if parsed and value is not None and not math.isfinite(value):
+    if parsed[1] and value is not None and not math.isfinite(value):
         m["nonfinite_count"] += 1
         m["last_at"] = at
         m["last_raw"] = str(raw_token)
@@ -4902,12 +5003,12 @@ def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset
         m["last_is_finite"] = False
         m["recent"].append({"value": None, "raw": str(raw_token), **at})
         m["recent"] = m["recent"][-8:]
-        return {"metric": name, "finite": False, "value": None, "raw": str(raw_token)}
-    if not parsed:
+        return {"finite": False, "value": None, "raw": str(raw_token)}
+    if not parsed[1]:
         m["invalid_count"] += 1
         m["last_at"] = at
         m["last_raw"] = str(raw_token)
-        return {"metric": name, "finite": False, "value": None, "raw": str(raw_token),
+        return {"finite": False, "value": None, "raw": str(raw_token),
                 "invalid": True}
     fv = float(value)
     m["finite_count"] += 1
@@ -4952,17 +5053,158 @@ def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset
             m["non_monotonic"] = False
     if extra:
         m.update(extra)
-    return {"metric": name, "finite": True, "value": fv, "raw": str(raw_token)}
+    return {"finite": True, "value": fv, "raw": str(raw_token)}
 
+
+def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset,
+                           now, extra=None, generation=None, rule_generation=None,
+                           source_unit=None, column=None, line_segment=None,
+                           rule=None):
+    if not isinstance(name, str) or not name:
+        return None
+    fs = state.get("files", {}).get(source)
+    if fs is None:
+        fs = state.setdefault("files", {}).setdefault(source, _monitor_default_fs(source))
+        _monitor_upgrade_fs(fs, source)
+    gen = int(generation if generation is not None else fs.get("generation", 0))
+    if fs.get("metrics_generation") != gen:
+        old_metrics = fs.get("metrics") or {}
+        if old_metrics:
+            hist = state.setdefault("historical_metrics", {})
+            hist[f"{source}#g{fs.get('metrics_generation', 0)}"] = old_metrics
+            if len(hist) > 100:
+                for k in list(hist.keys())[:len(hist) - 100]:
+                    hist.pop(k, None)
+        fs["metrics"] = {}
+        fs["metrics_generation"] = gen
+    metrics = fs["metrics"]
+    if name not in metrics and len(metrics) >= 500:
+        name = "_overflow"
+    # Rule metric statistics are scoped to the current rule generation; old
+    # rule-generation values are archived as stale and never reused as current.
+    if rule_generation is not None and name in metrics:
+        existing = metrics[name]
+        if existing.get("last_rule_generation") not in (None, rule_generation):
+            stale = state.setdefault("stale_rule_metrics", {}).setdefault(
+                source, {}).setdefault(name, [])
+            stale.append({
+                "generation": fs.get("generation"), "rule_generation": existing.get("last_rule_generation"),
+                "rule_version": existing.get("rule_version"), "stats": existing,
+                "superseded_at": _monitor_iso(now)})
+            if len(stale) > 20:
+                del stale[:len(stale) - 20]
+            metrics[name] = _monitor_new_metric_stat(name, unit)
+    m = metrics.setdefault(name, _monitor_new_metric_stat(name, unit))
+    if rule_generation is not None:
+        m["last_rule_generation"] = rule_generation
+        m["rule_generation"] = rule_generation
+        m["rule"] = rule
+    m["source"] = source
+    m["generation"] = gen
+    if source_unit:
+        m["source_unit"] = source_unit
+    at = {"source": source, "line": line_no, "offset": offset,
+          "at": _monitor_iso(now), "generation": gen}
+    if column is not None:
+        at["column"] = column
+    if source_unit:
+        at["source_unit"] = source_unit
+    res = _monitor_metric_stat_update(m, raw_token, at, unit, extra=extra)
+    unit_key = source_unit or (f"col:{column}" if column is not None else "default")
+    by_unit = m.setdefault("by_unit", {})
+    if len(by_unit) >= 64 and unit_key not in by_unit:
+        unit_key = "_overflow"
+    um = by_unit.setdefault(unit_key, _monitor_new_metric_stat(name, unit))
+    um["source_unit"] = unit_key
+    um["generation"] = gen
+    if rule_generation is not None:
+        um["last_rule_generation"] = rule_generation
+    _monitor_metric_stat_update(um, raw_token, at, unit)
+    out = {"metric": name, "units": unit_key}
+    out.update(res)
+    return out
+
+
+def _monitor_rebuild_metrics_view(state):
+    """Rebuild current-generation derived metric views from per-source files."""
+    spec = state.get("spec") or {}
+    rules_info = state.get("rules") or {}
+    rule_names = list(state.get("rule_metric_names") or [])
+    rules_ok = (not spec.get("rules_path")) or rules_info.get("status") == "ok"
+    rules_gen = int(state.get("rules_generation", 0))
+    by_source = {}
+    stale_rules = {}
+    seen_sources = list(spec.get("logs") or [])
+    for p in (state.get("files") or {}):
+        if p not in seen_sources:
+            seen_sources.append(p)
+    for src in seen_sources:
+        fs = (state.get("files") or {}).get(src, {})
+        fs_gen = fs.get("generation", 0)
+        raw_metrics = fs.get("metrics") or {}
+        if fs.get("metrics_generation") not in (None, fs_gen):
+            raw_metrics = {}
+        current = {}
+        for name, stat in raw_metrics.items():
+            is_rule_metric = (name in rule_names) or (stat.get("rule_generation") is not None)
+            if is_rule_metric:
+                if rules_ok and stat.get("last_rule_generation") == rules_gen:
+                    current[name] = stat
+                else:
+                    stale_rules.setdefault(src, {})[name] = stat
+            else:
+                current[name] = stat
+        by_source[src] = {"generation": fs_gen, "metrics": current}
+    state["metrics_by_source"] = by_source
+    state["stale_rule_metrics"] = stale_rules
+    nonempty = [(src, v["metrics"]) for src, v in by_source.items() if v["metrics"]]
+    if not nonempty:
+        state["metrics"] = {}
+    elif len(nonempty) == 1:
+        state["metrics"] = copy.deepcopy(nonempty[0][1])
+    else:
+        agg = {}
+        for src, mdict in nonempty:
+            for name, stat in mdict.items():
+                if name not in agg:
+                    a = copy.deepcopy(stat)
+                    a["by_source"] = {src: copy.deepcopy(stat)}
+                    if isinstance(a.get("by_unit"), dict):
+                        a["by_unit"] = copy.deepcopy(a["by_unit"])
+                    agg[name] = a
+                    continue
+                a = agg[name]
+                a["count"] = int(a.get("count", 0)) + int(stat.get("count", 0))
+                a["finite_count"] = int(a.get("finite_count", 0)) + int(stat.get("finite_count", 0))
+                a["nonfinite_count"] = int(a.get("nonfinite_count", 0)) + int(stat.get("nonfinite_count", 0))
+                a["invalid_count"] = int(a.get("invalid_count", 0)) + int(stat.get("invalid_count", 0))
+                if stat.get("min") is not None and (a.get("min") is None or stat["min"] < a["min"]):
+                    a["min"] = stat["min"]
+                    a["min_at"] = stat.get("min_at")
+                if stat.get("max") is not None and (a.get("max") is None or stat["max"] > a["max"]):
+                    a["max"] = stat["max"]
+                    a["max_at"] = stat.get("max_at")
+                # keep latest last by last_at.at string if available
+                if stat.get("last_at") and (not a.get("last_at") or
+                                            str(stat["last_at"].get("at", "")) >=
+                                            str(a["last_at"].get("at", ""))):
+                    a["last"] = stat.get("last")
+                    a["last_at"] = stat.get("last_at")
+                    a["trend"] = stat.get("trend")
+                a.setdefault("by_source", {})[src] = copy.deepcopy(stat)
+        state["metrics"] = agg
+    return state["metrics"]
 
 def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_line,
                             kind, severity, message, snippet, key_extra=None,
                             metric=None, value=None, value_raw=None, unit=None,
-                            rule=None, extra=None, now=None):
+                            rule=None, extra=None, now=None, source_unit=None,
+                            column=None, evidence_path=None, rule_generation=None,
+                            rule_version=None):
     now = now if now is not None else _monitor_now()
     if severity not in ("note", "abnormal", "critical"):
         severity = "abnormal"
-    key = f"{kind}|{source}|{key_extra or metric or ''}"
+    key = f"{kind}|{source}|g{generation}|{key_extra or metric or ''}"
     safe_value = _monitor_safe_num(value)
     raw_val = value_raw if value_raw is not None else (
         None if safe_value is None else str(safe_value))
@@ -4987,6 +5229,9 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
         active["last_snippet"] = snippet
         active["last_value"] = safe_value
         active["last_value_raw"] = raw_val
+        active["last_column"] = column
+        active["last_source_unit"] = source_unit
+        active["last_evidence_path"] = evidence_path
         active["last_physical_time"] = state.get("physical_time")
         active["last_iteration"] = state.get("iteration")
         active["duration_s"] = round(max(0.0, now - float(active.get("first_seen_epoch", now))), 3)
@@ -5043,6 +5288,11 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
             "count": 1, "first_value": None, "last_value": None,
             "extreme_value": None, "min_value": None, "max_value": None,
             "unit": None, "metric": None, "rule": None,
+            "source_unit": source_unit, "column": column,
+            "last_column": column, "last_source_unit": source_unit,
+            "evidence_path": evidence_path or source,
+            "last_evidence_path": evidence_path or source,
+            "rule_generation": rule_generation, "rule_version": rule_version,
             "physical_time": state.get("physical_time"),
             "iteration": state.get("iteration"), "phase": state.get("phase"),
             "snippet": snippet, "first_snippet": snippet, "last_snippet": snippet,
@@ -5073,6 +5323,11 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
         "extreme_source": source if safe_value is not None else None,
         "min_value": safe_value, "max_value": safe_value,
         "unit": unit, "metric": metric, "rule": rule,
+        "source_unit": source_unit, "column": column,
+        "last_column": column, "last_source_unit": source_unit,
+        "evidence_path": evidence_path or source,
+        "last_evidence_path": evidence_path or source,
+        "rule_generation": rule_generation, "rule_version": rule_version,
         "physical_time": state.get("physical_time"),
         "iteration": state.get("iteration"), "phase": state.get("phase"),
         "snippet": snippet, "first_snippet": snippet, "last_snippet": snippet,
@@ -5090,8 +5345,11 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
 
 
 def _monitor_recover_anomaly(state, kind, source, key_extra, now, source_line=None,
-                             value=None, value_raw=None, reason="recovered", all_matching=False):
+                             value=None, value_raw=None, reason="recovered",
+                             all_matching=False, generation=None, rule_generation=None):
     recovered = []
+    target_key = (f"{kind}|{source}|g{generation}|{key_extra}"
+                  if generation is not None else f"{kind}|{source}|{key_extra}")
     for a in state.get("anomalies") or []:
         if a.get("recovered"):
             continue
@@ -5101,8 +5359,12 @@ def _monitor_recover_anomaly(state, kind, source, key_extra, now, source_line=No
             if a.get("source") != source:
                 continue
         else:
-            if a.get("key") != f"{kind}|{source}|{key_extra}":
+            if a.get("key") != target_key:
                 continue
+        if generation is not None and a.get("generation") != generation:
+            continue
+        if rule_generation is not None and a.get("rule_generation") != rule_generation:
+            continue
         a["recovered"] = True
         a["recovered_at"] = _monitor_iso(now)
         a["recovered_at_epoch"] = now
@@ -6698,14 +6960,7 @@ def _monitor_apply_update_spec(cfg, state, new_spec):
     # ensure file state entries exist for newly added logs
     for p in spec.get("logs") or []:
         if p not in state.setdefault("files", {}):
-            state["files"][p] = {
-                "path": p, "exists": False, "inode": None, "offset": 0, "line": 0,
-                "stream_line": 0, "generation": 0, "partial_b64": "",
-                "bytes_read": 0, "lines_read": 0, "unparsed_lines": 0,
-                "recognized_lines": 0, "read_errors": 0, "rotations": 0,
-                "truncations": 0, "missing_since": None, "last_read_at": None,
-                "last_read_range": None, "read_ranges": [],
-            }
+            state["files"][p] = _monitor_default_fs(p)
     return spec
 
 
