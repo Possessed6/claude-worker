@@ -23,6 +23,7 @@ WRAPPER = REPO / "claude-worker"
 FAKE = REPO / "tests" / "fake_claude.py"
 REAL_SKILL = REPO / "SKILL.md"
 REAL_OPENAI = REPO / "agents" / "openai.yaml"
+REAL_REFS = REPO / "references"
 
 _MOD_COUNTER = [0]
 
@@ -140,6 +141,10 @@ class Base(unittest.TestCase):
                   self.home / ".claude/skills/claude-worker/SKILL.md"):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(txt, encoding="utf-8")
+            ref_dir = p.parent / "references"
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            for rf in sorted(REAL_REFS.glob("*.md")):
+                ref_dir.joinpath(rf.name).write_bytes(rf.read_bytes())
         oy = self.home / ".agents/skills/claude-worker/agents/openai.yaml"
         oy.parent.mkdir(parents=True, exist_ok=True)
         oy.write_text(REAL_OPENAI.read_text(encoding="utf-8"), encoding="utf-8")
@@ -5060,7 +5065,9 @@ class TestDoctor(Base):
         self.assertEqual(names["state_permissions"], "PASS")
         self.assertEqual(names["readonly_default"], "PASS")
         self.assertEqual(names["skill_consistency"], "PASS")
+        self.assertEqual(names["skill_references"], "PASS")
         self.assertEqual(names["codex_openai_yaml"], "PASS")
+        self.assertEqual(d["version"], "1.4.0")
         # probe (fake returns OK with full fields)
         r = self.run_cw(["doctor", "--json"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -5111,6 +5118,43 @@ class TestDoctor(Base):
         self.assertEqual(sc["status"], "WARN")
         self.assertEqual(d["overall"], "WARN")
         self.assertEqual(r.returncode, 0)
+
+    def test_doctor_reference_consistency_and_missing_reference(self):
+        self.make_skills()
+        r = self.run_cw(["doctor", "--no-probe", "--json"])
+        d = json.loads(r.stdout)
+        names = {c["name"]: c["status"] for c in d["checks"]}
+        self.assertEqual(names["skill_references"], "PASS")
+        self.assertEqual(d["overall"], "PASS")
+        # reference copies differ across the two deployed sides
+        ref = self.home / ".claude/skills/claude-worker/references/research-workflows.md"
+        original = ref.read_bytes()
+        ref.write_bytes(original + b"\nextra\n")
+        r2 = self.run_cw(["doctor", "--no-probe", "--json"])
+        d2 = json.loads(r2.stdout)
+        rc2 = [c for c in d2["checks"] if c["name"] == "skill_references"][0]
+        self.assertEqual(rc2["status"], "WARN")
+        self.assertIn("differ", rc2["message"])
+        self.assertEqual(d2["overall"], "WARN")
+        ref.write_bytes(original)
+        # missing reference copy is reported, not silently accepted
+        ref.unlink()
+        r3 = self.run_cw(["doctor", "--no-probe", "--json"])
+        d3 = json.loads(r3.stdout)
+        rc3 = [c for c in d3["checks"] if c["name"] == "skill_references"][0]
+        self.assertEqual(rc3["status"], "WARN")
+        self.assertIn("missing reference", rc3["message"])
+        # skill text not referencing a deployed reference file is also flagged
+        self.make_skills()
+        sk = self.home / ".agents/skills/claude-worker/SKILL.md"
+        sk.write_text(sk.read_text(encoding="utf-8").replace(
+            "references/cfd-monitoring.md", "references/removed.md"),
+            encoding="utf-8")
+        r4 = self.run_cw(["doctor", "--no-probe", "--json"])
+        d4 = json.loads(r4.stdout)
+        rc4 = [c for c in d4["checks"] if c["name"] == "skill_references"][0]
+        self.assertEqual(rc4["status"], "WARN")
+        self.assertIn("does not reference cfd-monitoring.md", rc4["message"])
 
     def test_doctor_invalid_timeout(self):
         def strict_json(s):

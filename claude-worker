@@ -31,7 +31,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
@@ -40,6 +40,7 @@ SKILL_PATHS = [
     HOME / ".claude/skills/claude-worker/SKILL.md",
 ]
 OPENAI_YAML_PATH = HOME / ".agents/skills/claude-worker/agents/openai.yaml"
+SKILL_REFERENCE_FILES = ("research-workflows.md", "cfd-monitoring.md")
 
 DEFAULT_DENY_PATHS = [
     "~/.ssh",
@@ -4051,6 +4052,37 @@ def _check_skills():
         checks.append({"name": "skill_consistency",
                        "status": "PASS" if same else "WARN",
                        "message": "two skill copies are identical" if same else "two skill copies differ"})
+    ref_problems = []
+    ref_ok_names = []
+    skill_texts = [(p, c.decode("utf-8", errors="replace"))
+                   for p, c in zip(SKILL_PATHS, contents) if c is not None]
+    for name in SKILL_REFERENCE_FILES:
+        datas = []
+        for skill_path in SKILL_PATHS:
+            rp = skill_path.parent / "references" / name
+            if not rp.is_file():
+                ref_problems.append(f"missing reference: {rp}")
+                datas.append(None)
+                continue
+            try:
+                datas.append(rp.read_bytes())
+            except OSError as e:
+                ref_problems.append(f"unreadable reference: {rp}: {e}")
+                datas.append(None)
+        if all(d is not None for d in datas):
+            if len(set(datas)) != 1:
+                ref_problems.append(f"reference copies differ: {name}")
+            else:
+                ref_ok_names.append(name)
+        for skill_path, txt in skill_texts:
+            if f"references/{name}" not in txt:
+                ref_problems.append(f"skill does not reference {name}: {skill_path}")
+    if ref_problems:
+        checks.append({"name": "skill_references", "status": "WARN",
+                       "message": "; ".join(ref_problems[:6])})
+    else:
+        checks.append({"name": "skill_references", "status": "PASS",
+                       "message": f"{len(ref_ok_names)} reference file(s) identical on both sides and referenced"})
     oy = OPENAI_YAML_PATH
     if not oy.is_file():
         checks.append({"name": "codex_openai_yaml", "status": "WARN",
