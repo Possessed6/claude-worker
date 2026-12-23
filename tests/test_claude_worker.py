@@ -3577,6 +3577,43 @@ class TestReliabilityV128(Base):
                             and "init line 1" in x["message"] for x in cross))
 
 
+class TestDocsContract(unittest.TestCase):
+    def test_research_workflow_triggers_references_and_boundaries(self):
+        skill = REAL_SKILL.read_text(encoding="utf-8")
+        meta = REAL_OPENAI.read_text(encoding="utf-8")
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        privacy = (REPO / "PRIVACY.md").read_text(encoding="utf-8")
+        refs = {p.name: p.read_text(encoding="utf-8")
+                for p in sorted(REAL_REFS.glob("*.md"))}
+        self.assertIn("research-workflows.md", refs)
+        self.assertIn("cfd-monitoring.md", refs)
+        for name in ("research-workflows.md", "cfd-monitoring.md"):
+            self.assertIn(f"references/{name}", skill)
+        combined = "\n".join([skill, meta, readme, refs["research-workflows.md"]])
+        for term in ("文献比较", "理论推导", "量纲", "科研代码", "数据质量",
+                     "实验设计", "论文审稿", "竞争性假设", "项目整理", "持续监测",
+                     "CFD", "OpenFOAM", "hy2Foam"):
+            self.assertIn(term, combined)
+        for term in ("事实", "推断", "假设", "未知", "证据", "页码", "字段",
+                     "版本", "权威来源", "反例", "遗漏变量", "可检验预测",
+                     "不设", "只读", "权限", "未验证", "需宿主配合"):
+            self.assertIn(term, skill)
+        self.assertIn("低", skill)
+        self.assertIn("极高", skill)
+        self.assertIn("写作草稿", skill)
+        # Monitoring docs must not make an absolute no-loss promise.
+        for txt in (skill, readme, privacy, refs["cfd-monitoring.md"]):
+            self.assertNotIn("绝不丢数据", txt)
+        self.assertIn("缺失", skill)
+        self.assertIn("不提供绝对无丢失保证", readme)
+        # Installer deploys references to both skill copies and docs next to config.
+        installer = (REPO / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("references/*.md", installer)
+        self.assertIn(".agents/skills/claude-worker", installer)
+        self.assertIn(".claude/skills/claude-worker", installer)
+        self.assertIn("PRIVACY.md", installer)
+
+
 class TestMonitor(Base):
     def setUp(self):
         super().setUp()

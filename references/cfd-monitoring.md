@@ -52,7 +52,7 @@
 ### 3.6 暂停/轮转/旧尾部（P1-2）
 
 - 暂停期间日志继续增长；恢复后从保存 offset 补齐并写 pause/resume gap。若旧日志被 rename 轮转，监测器扫描同一源目录（排除符号链接与受限路径）按 dev/inode 找旧文件，从保存 offset 读到 EOF，尽量处理完整行与无换行尾行（`partial_line_at_rotation`、`unterminated_tail_processed`），旧证据标注 `evidence_path` 为旧文件路径、`source` 为配置的原路径、旧 generation。
-- 连续多次 rename 不改变 inode，仍可定位到最新旧路径并排空。若旧文件移出源目录/被删除/无法读取，记录 `rotated_tail_unavailable` 或 `rotated_tail_incomplete`（`tail_recoverable: false`、credibility 标记）；覆盖可信度降级、无更高异常时 severity 为 `unknown`，并把未恢复尾部字节列为未知，报告 limitations 明确**不承诺“绝不丢数据”**。无法读到旧尾部时不得猜测其内容。
+- 连续多次 rename 不改变 inode，仍可定位到最新旧路径并排空。若旧文件移出源目录/被删除/无法读取，记录 `rotated_tail_unavailable` 或 `rotated_tail_incomplete`（`tail_recoverable: false`、credibility 标记）；覆盖可信度降级、无更高异常时 severity 为 `unknown`，并把未恢复尾部字节列为未知，报告 limitations 明确**不承诺绝对无丢失**。无法读到旧尾部时不得猜测其内容。
 
 ## 4. 规则文件字段与示例
 
