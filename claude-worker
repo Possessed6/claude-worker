@@ -1389,6 +1389,8 @@ def load_session_meta(sid):
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if _first_lone_surrogate(data) is not None:
+        return None
     if isinstance(data, dict) and isinstance(data.get("original_cwd"), str):
         return data
     return None
@@ -2791,6 +2793,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics):
                 add_unassigned(e, forced_uncertain[idx])
 
     legacy_entries = [e for e in results if not e["call_id"]]
+    legacy_failure_reason = None
     if legacy_entries:
         unseg_legacy = [e for e in unsegmented if not e["call_id"]]
         can_segment = (bool(segments) and len(segments) == len(calls)
@@ -2816,6 +2819,9 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics):
                 else:
                     add_unassigned(e, f"历史结果校验失败：{msg}")
                     forced_uncertain[i] = "关联不确定：历史结果校验失败：" + msg
+                    if "session_id" in msg:
+                        add_semantic_diag("session_mismatch", "SessionMismatch",
+                                          e["line"], msg)
         elif (len(calls) == 1 and len(results) == 1 and len(legacy_entries) == 1
               and not segments):
             e = legacy_entries[0]
@@ -2846,6 +2852,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics):
                 reason = "无法可靠关联历史结果：" + meta_problem
             else:
                 reason = "无法可靠关联历史结果：事件缺少 call_id 且没有可用的调用边界"
+            legacy_failure_reason = reason
             for e in legacy_entries:
                 add_unassigned(e, reason)
 
@@ -2893,7 +2900,11 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics):
                 msg = "结果缺失：该调用的事件流中没有有效 result 事件"
             elif legacy_unassigned:
                 status = "uncertain"
-                if isinstance(cid, str) and cid:
+                if legacy_failure_reason:
+                    msg = ("关联不确定：" + legacy_failure_reason
+                           if not legacy_failure_reason.startswith("关联不确定")
+                           else legacy_failure_reason)
+                elif isinstance(cid, str) and cid:
                     msg = "关联不确定：事件中未找到该调用的 call_id，且存在无法归属的历史结果"
                 else:
                     msg = "关联不确定：调用记录缺少 call_id，且存在无法归属的历史结果"
