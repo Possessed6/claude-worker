@@ -257,57 +257,129 @@ def _json_loads_collect_identity_dups(text):
 
 
 def _json_top_level_key_lines(text):
-    """Best-effort physical line map for top-level JSON object keys."""
+    """Physical line map for top-level JSON object keys (position-aware).
+
+    Handles nested objects/arrays, string escapes (including Unicode escapes),
+    arbitrary whitespace, and LF/CRLF/CR physical newlines. Returns {} when the
+    text cannot be scanned so callers report an explicit unknown location rather
+    than fabricating a line number.
+    """
     lines = {}
-    i = 0
     n = len(text)
-    line = 1
-    depth = 0
-    while i < n:
+    pos = [0]
+    line = [1]
+
+    def skip_ws():
+        i = pos[0]
+        while i < n:
+            ch = text[i]
+            if ch in " \t":
+                i += 1
+            elif ch == "\r":
+                if i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
+                line[0] += 1
+            elif ch == "\n":
+                i += 1
+                line[0] += 1
+            else:
+                break
+        pos[0] = i
+
+    def parse_string():
+        i = pos[0]
+        if i >= n or text[i] != '"':
+            raise ValueError("expected string")
+        start_i = i
+        i += 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    raise ValueError("bad escape")
+                i += 2
+                continue
+            if ch == '"':
+                i += 1
+                pos[0] = i
+                return json.loads(text[start_i:i])
+            if ch in "\r\n":
+                raise ValueError("raw newline in string")
+            i += 1
+        raise ValueError("unterminated string")
+
+    def parse_value(depth):
+        skip_ws()
+        i = pos[0]
+        if i >= n:
+            raise ValueError("unexpected end")
         ch = text[i]
         if ch == '"':
-            start = i
-            start_line = line
-            j = i + 1
-            while j < n:
-                c = text[j]
-                if c == "\\":
-                    j += 2
+            parse_string()
+            return
+        if ch == "{":
+            pos[0] = i + 1
+            skip_ws()
+            if pos[0] < n and text[pos[0]] == "}":
+                pos[0] += 1
+                return
+            while True:
+                skip_ws()
+                if pos[0] >= n or text[pos[0]] != '"':
+                    raise ValueError("expected object key")
+                key_line = line[0]
+                key = parse_string()
+                skip_ws()
+                if pos[0] >= n or text[pos[0]] != ":":
+                    raise ValueError("expected colon")
+                pos[0] += 1
+                if depth == 0 and isinstance(key, str):
+                    lines.setdefault(key, []).append(key_line)
+                parse_value(depth + 1)
+                skip_ws()
+                if pos[0] < n and text[pos[0]] == ",":
+                    pos[0] += 1
                     continue
-                if c == '"':
-                    j += 1
-                    break
-                if c == "\n":
-                    line += 1
-                j += 1
-            token = text[start:j]
-            k = j
-            while k < n and text[k] in " \t\r\n":
-                if text[k] == "\n":
-                    line += 1
-                k += 1
-            if depth == 1 and k < n and text[k] == ":":
-                try:
-                    key = json.loads(token)
-                except Exception:
-                    key = None
-                if isinstance(key, str):
-                    lines.setdefault(key, []).append(start_line)
-            i = j
-            continue
-        if ch in "{[":
-            depth += 1
+                if pos[0] < n and text[pos[0]] == "}":
+                    pos[0] += 1
+                    return
+                raise ValueError("expected ',' or '}'")
+        if ch == "[":
+            pos[0] = i + 1
+            skip_ws()
+            if pos[0] < n and text[pos[0]] == "]":
+                pos[0] += 1
+                return
+            while True:
+                parse_value(depth + 1)
+                skip_ws()
+                if pos[0] < n and text[pos[0]] == ",":
+                    pos[0] += 1
+                    continue
+                if pos[0] < n and text[pos[0]] == "]":
+                    pos[0] += 1
+                    return
+                raise ValueError("expected ',' or ']'")
+        # number / true / false / null
+        start_i = i
+        while i < n and text[i] not in " \t\r\n,]}":
             i += 1
-            continue
-        if ch in "}]":
-            depth = max(0, depth - 1)
-            i += 1
-            continue
-        if ch == "\n":
-            line += 1
-        i += 1
-    return lines
+        if i == start_i:
+            raise ValueError("invalid value")
+        pos[0] = i
+        return
 
+    try:
+        skip_ws()
+        parse_value(0)
+        skip_ws()
+        if pos[0] != n:
+            return {}
+        return lines
+    except Exception:
+        return {}
 
 def sanitize_json_value(value):
     if isinstance(value, float):
@@ -1442,12 +1514,12 @@ def _iter_binary_physical_lines(path):
                 return
 
 
-def iter_jsonl_records(path, diagnostics=None):
-    """Yield (physical_lineno, dict_record) from a JSONL file.
+def iter_jsonl_records_full(path, diagnostics=None):
+    """Yield (physical_lineno, dict_or_None, problem_kind_or_None).
 
-    Splits only on physical LF/CRLF/CR bytes (never str.splitlines()), decodes
-    each line strictly as UTF-8, rejects isolated surrogate code points, and
-    reports malformed lines without echoing raw line content.
+    Blank physical lines are skipped. Every non-blank line yields either a
+    validated JSON object or (None, problem_kind) so boundary-sensitive callers
+    can detect skipped/corrupt records instead of silently continuing.
     """
     path = Path(path)
     lineno = 0
@@ -1463,6 +1535,7 @@ def iter_jsonl_records(path, diagnostics=None):
                     diagnostics.append(_jsonl_diag(
                         path, lineno, "invalid_utf8", e,
                         detail=f"{e.reason} at byte {e.start} of line"))
+                yield lineno, None, "invalid_utf8"
                 continue
             try:
                 obj, identity_dups = _json_loads_collect_identity_dups(text)
@@ -1470,6 +1543,7 @@ def iter_jsonl_records(path, diagnostics=None):
                 kind = "truncated_tail" if not terminated else "json_error"
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(path, lineno, kind, e))
+                yield lineno, None, kind
                 continue
             if identity_dups:
                 if diagnostics is not None:
@@ -1477,6 +1551,7 @@ def iter_jsonl_records(path, diagnostics=None):
                         path, lineno, "duplicate_identity_key",
                         detail="duplicate identity key(s): " + ", ".join(identity_dups),
                         error_name="DuplicateIdentityKey"))
+                yield lineno, None, "duplicate_identity_key"
                 continue
             cp = _first_lone_surrogate(obj)
             if cp is not None:
@@ -1485,19 +1560,33 @@ def iter_jsonl_records(path, diagnostics=None):
                         path, lineno, "invalid_unicode",
                         detail=f"isolated surrogate code point U+{cp:04X}",
                         error_name="UnicodeError"))
+                yield lineno, None, "invalid_unicode"
                 continue
             if not isinstance(obj, dict):
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(
                         path, lineno, "invalid_record_type",
                         detail=f"expected JSON object, got {type(obj).__name__}"))
+                yield lineno, None, "invalid_record_type"
                 continue
-            yield lineno, obj
+            yield lineno, obj, None
     except OSError as e:
         if diagnostics is not None:
             diagnostics.append(_jsonl_diag(path, lineno + 1 if lineno else None,
                                            "read_error", e))
+        yield (lineno + 1 if lineno else None), None, "read_error"
 
+
+def iter_jsonl_records(path, diagnostics=None):
+    """Yield (physical_lineno, dict_record) from a JSONL file.
+
+    Splits only on physical LF/CRLF/CR bytes (never str.splitlines()), decodes
+    each line strictly as UTF-8, rejects isolated surrogate code points, and
+    reports malformed lines without echoing raw line content.
+    """
+    for lineno, obj, problem in iter_jsonl_records_full(path, diagnostics):
+        if problem is None and obj is not None:
+            yield lineno, obj
 
 def _dedupe_diagnostics(diagnostics):
     out = []
@@ -1564,7 +1653,7 @@ def inspect_session_meta_detail(sid):
         msg = f"session metadata is not a regular file: {p}"
         return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     try:
-        raw = p.read_text(encoding="utf-8")
+        raw = p.read_bytes().decode("utf-8")
     except UnicodeDecodeError as e:
         msg = f"session metadata {p} is not valid UTF-8: {e.reason} at byte {e.start}"
         return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
