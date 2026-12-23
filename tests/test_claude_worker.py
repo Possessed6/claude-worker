@@ -27,6 +27,25 @@ REAL_OPENAI = REPO / "agents" / "openai.yaml"
 _MOD_COUNTER = [0]
 
 
+def _first_lone_surrogate(value):
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError:
+                for ch in cur:
+                    if 0xD800 <= ord(ch) <= 0xDFFF:
+                        return ord(ch)
+        elif isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return None
+
+
 def load_module(home, state=None, cfg=None):
     _MOD_COUNTER[0] += 1
     env = {
@@ -1911,6 +1930,494 @@ class TestAuditUnicodeAndAlignment(Base):
         self.assertIn("无法确认归属", r_td.stdout)
 
 
+    def test_legacy_misalignment_requires_meta_integrity(self):
+        sid = "12121212-1111-2222-3333-444444444444"
+
+        def build(name, calls_spec, events_spec, meta_obj):
+            st = self.home / name
+            (st / "events").mkdir(parents=True)
+            if meta_obj is not None:
+                (st / "sessions").mkdir()
+                (st / "sessions" / f"{sid}.json").write_text(
+                    json.dumps(meta_obj), encoding="utf-8")
+            with open(st / "calls.jsonl", "w", encoding="utf-8") as fh:
+                for x in calls_spec:
+                    rec = {
+                        "call_id": f"cid{x}", "caller": "legacy", "cwd": str(self.dirA),
+                        "task": f"task {x}", "session_id": sid, "ok": True,
+                        "is_error": False, "result_chars": 4,
+                    }
+                    fh.write(json.dumps(rec) + "\n")
+            lines = []
+            for x in events_spec:
+                lines.append(json.dumps({
+                    "type": "system", "subtype": "init", "cwd": str(self.dirA),
+                    "session_id": sid, "tools": []}))
+                lines.append(json.dumps({
+                    "type": "result", "is_error": False,
+                    "result": f"res{x}", "session_id": sid}))
+            (st / "events" / f"{sid}.jsonl").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8")
+            return st, {"CLAUDE_WORKER_STATE_DIR": str(st)}
+
+        # calls and events each lost a different call; equal lengths/cwd/count
+        st, env = build("legacy_mismatch_2x2", ["A", "B"], ["B", "C"],
+                        {"session_id": sid, "original_cwd": str(self.dirA),
+                         "call_ids": ["cidA", "cidB", "cidC"]})
+        r = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sj = self.strict_json(r.stdout)
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual([x["result"] for x in sj["call_results"]], [None, None])
+        self.assertEqual(sj["results"], ["resB", "resC"])
+        self.assertEqual([x["result"] for x in sj["unassigned_results"]],
+                         ["resB", "resC"])
+        self.assertTrue(all("call_ids" in x["reason"] or "不一致" in x["reason"]
+                            for x in sj["unassigned_results"]))
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+        self.assertIn("关联不确定", rt.stdout)
+        self.assertIn("无法确认归属", rt.stdout)
+        lines = rt.stdout.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                self.assertIn("关联不确定", lines[i + 1])
+
+        st, env = build("legacy_mismatch_1x1", ["A"], ["B"],
+                        {"session_id": sid, "original_cwd": str(self.dirA),
+                         "call_ids": ["cidA", "cidB"]})
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+        self.assertEqual(sj["results"], ["resB"])
+        self.assertEqual(len(sj["unassigned_results"]), 1)
+
+        # meta exists but has no call_ids: index integrity cannot be confirmed
+        st, env = build("legacy_no_meta_ids", ["A", "B"], ["A", "B"],
+                        {"session_id": sid, "original_cwd": str(self.dirA)})
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual(len(sj["unassigned_results"]), 2)
+
+        # positive control: call_ids match calls and init boundaries validate
+        st, env = build("legacy_meta_ok", ["A", "B"], ["A", "B"],
+                        {"session_id": sid, "original_cwd": str(self.dirA),
+                         "call_ids": ["cidA", "cidB"]})
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["matched", "matched"])
+        self.assertEqual([x["result"] for x in sj["call_results"]],
+                         ["resA", "resB"])
+
+    def test_append_handles_missing_newline_and_truncated_tail(self):
+        sid_old = "23232323-1111-2222-3333-444444444444"
+        old_call = {
+            "call_id": "oldcid", "caller": "old", "cwd": str(self.dirA),
+            "task": "ECHO:old", "session_id": sid_old, "ok": True,
+            "is_error": False, "result_chars": 3,
+        }
+        old_s = json.dumps(old_call, ensure_ascii=False)
+
+        # complete final record without trailing newline: don't lose old record
+        st = self.home / "append_calls_valid"
+        st.mkdir()
+        (st / "calls.jsonl").write_text(old_s, encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:new"],
+                        env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn("trailing newline", d["audit_error"] or "")
+        self.assertIn(str(st / "calls.jsonl"), r.stderr)
+        raw = (st / "calls.jsonl").read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith(old_s + "\n"))
+        recs = [self.strict_json(x) for x in raw.split("\n") if x]
+        self.assertEqual([x["task"] for x in recs], ["ECHO:old", "ECHO:new"])
+        self.assertFalse(recs[-1].get("audit_ok", True))
+        self.assertTrue(any("trailing newline" in w
+                            for w in recs[-1].get("audit_warnings", [])))
+
+        # truncated final fragment: preserve it, separate line, append safely
+        st = self.home / "append_calls_truncated"
+        st.mkdir()
+        frag = '{"call_id":"broken","task":"SECRET_TRUNCATED_CALL_FRAG'
+        (st / "calls.jsonl").write_text(old_s + "\n" + frag, encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:new2"],
+                        env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn("truncated", d["audit_error"] or "")
+        self.assertIn("trailing newline", d["audit_error"] or "")
+        raw = (st / "calls.jsonl").read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith(old_s + "\n" + frag + "\n"))
+        lines = [x for x in raw.split("\n") if x]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[1], frag)
+        self.assertEqual(self.strict_json(lines[0])["task"], "ECHO:old")
+        self.assertEqual(self.strict_json(lines[2])["task"], "ECHO:new2")
+        rl = self.run_cw(["list", "--json"], env_extra=env)
+        self.assertEqual(rl.returncode, 0)
+        lj = self.strict_json(rl.stdout)
+        self.assertEqual(lj["count"], 2)
+        self.assertEqual([x["task"] for x in lj["calls"]], ["ECHO:old", "ECHO:new2"])
+        self.assertIn("line 2", " ".join(x["message"] for x in lj["diagnostics"]))
+        self.assertNotIn("SECRET_TRUNCATED_CALL_FRAG", rl.stdout + rl.stderr)
+
+        # events complete final line without newline: preserve old result
+        st = self.home / "append_events_valid"
+        (st / "events").mkdir(parents=True)
+        (st / "sessions").mkdir()
+        sid = "34343434-1111-2222-3333-444444444444"
+        old_ev_raw = (json.dumps({"type": "system", "subtype": "init",
+                                  "cwd": str(self.dirA), "session_id": sid,
+                                  "tools": []}) + "\n" +
+                      json.dumps({"type": "result", "is_error": False,
+                                  "result": "oldres", "session_id": sid}))
+        (st / "events" / f"{sid}.jsonl").write_text(old_ev_raw, encoding="utf-8")
+        (st / "sessions" / f"{sid}.json").write_text(
+            json.dumps({"session_id": sid, "original_cwd": str(self.dirA),
+                        "created": "x", "updated": "y", "call_ids": ["oldcid"],
+                        "add_dirs": []}), encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["resume", sid, "ECHO:newres"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn(str(st / "events" / f"{sid}.jsonl"), r.stderr)
+        self.assertIn("trailing newline", r.stderr)
+        ev_raw = (st / "events" / f"{sid}.jsonl").read_text(encoding="utf-8")
+        self.assertTrue(ev_raw.startswith(old_ev_raw + "\n"))
+        for line in ev_raw.split("\n"):
+            if line:
+                self.strict_json(line)
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(sj["results"], ["oldres", "newres"])
+
+        # events truncated fragment no newline: diagnose, new events separate
+        st = self.home / "append_events_truncated"
+        (st / "events").mkdir(parents=True)
+        (st / "sessions").mkdir()
+        sid = "35353535-1111-2222-3333-444444444444"
+        init_line = json.dumps({"type": "system", "subtype": "init",
+                                "cwd": str(self.dirA), "session_id": sid,
+                                "tools": []})
+        frag = '{"type": "result", "result": "SECRET_EV_TRUNC'
+        (st / "events" / f"{sid}.jsonl").write_text(init_line + "\n" + frag,
+                                                    encoding="utf-8")
+        (st / "sessions" / f"{sid}.json").write_text(
+            json.dumps({"session_id": sid, "original_cwd": str(self.dirA),
+                        "created": "x", "updated": "y", "call_ids": ["oldcid"],
+                        "add_dirs": []}), encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["resume", sid, "ECHO:new4"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn("truncated", d["audit_error"] or "")
+        self.assertIn("trailing newline", d["audit_error"] or "")
+        ev_path = st / "events" / f"{sid}.jsonl"
+        ev_raw = ev_path.read_text(encoding="utf-8")
+        self.assertTrue(ev_raw.startswith(init_line + "\n" + frag + "\n"))
+        rs = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(rs.returncode, 0)
+        sj = self.strict_json(rs.stdout)
+        self.assertEqual(sj["results"], ["new4"])
+        self.assertIn("line 2", " ".join(x["message"] for x in sj.get("diagnostics", [])))
+        self.assertNotIn("SECRET_EV_TRUNC", rs.stdout + rs.stderr)
+
+        # combined calls + events both lacking trailing newlines on one resume
+        st = self.home / "append_both_valid"
+        (st / "events").mkdir(parents=True)
+        (st / "sessions").mkdir()
+        sid = "36363636-1111-2222-3333-444444444444"
+        old_call = {
+            "call_id": "oldcid", "caller": "old", "cwd": str(self.dirA),
+            "task": "ECHO:oldres", "session_id": sid, "ok": True,
+            "is_error": False, "result_chars": 6,
+        }
+        old_s = json.dumps(old_call)
+        (st / "calls.jsonl").write_text(old_s, encoding="utf-8")
+        old_ev_raw = (json.dumps({"type": "system", "subtype": "init",
+                                  "cwd": str(self.dirA), "session_id": sid,
+                                  "tools": []}) + "\n" +
+                      json.dumps({"type": "result", "is_error": False,
+                                  "result": "oldres", "session_id": sid}))
+        (st / "events" / f"{sid}.jsonl").write_text(old_ev_raw, encoding="utf-8")
+        (st / "sessions" / f"{sid}.json").write_text(
+            json.dumps({"session_id": sid, "original_cwd": str(self.dirA),
+                        "created": "x", "updated": "y", "call_ids": ["oldcid"],
+                        "add_dirs": []}), encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["resume", sid, "ECHO:newboth"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.strict_json(r.stdout)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn("calls.jsonl", d["audit_error"] or "")
+        self.assertIn("events", d["audit_error"] or "")
+        self.assertIn("trailing newline", r.stderr)
+        raw_calls = (st / "calls.jsonl").read_text(encoding="utf-8")
+        self.assertTrue(raw_calls.startswith(old_s + "\n"))
+        self.assertEqual(len([x for x in raw_calls.split("\n") if x]), 2)
+        self.assertTrue((st / "events" / f"{sid}.jsonl").read_text(
+            encoding="utf-8").startswith(old_ev_raw + "\n"))
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(sj["results"], ["oldres", "newboth"])
+
+    def test_invalid_unicode_audit_records_are_isolated(self):
+        sid = "44444444-1111-2222-3333-444444444444"
+        st = self.home / "bad_unicode_calls"
+        st.mkdir()
+        good1 = {"call_id": "g1", "caller": "ok", "cwd": str(self.dirA),
+                 "task": "good1", "session_id": sid, "ok": True,
+                 "is_error": False, "result_chars": 1}
+        good2 = {"call_id": "g2", "caller": "ok", "cwd": str(self.dirA),
+                 "task": "good2", "session_id": sid, "ok": True,
+                 "is_error": False, "result_chars": 1}
+        good3 = {"call_id": "g3", "caller": "ok", "cwd": str(self.dirA),
+                 "task": "good3\u2028😀", "session_id": sid, "ok": True,
+                 "is_error": False, "result_chars": 1}
+        bad_utf8 = (b'{"call_id":"b1","caller":"bad","task":"SECRET_UTF8_\xff\xfe",'
+                    b'"session_id":"' + sid.encode() + b'","ok":true}')
+        sur_hi = ('{"call_id":"b2","caller":"bad","task":"SECRET_SUR_HI\\ud800",'
+                  f'"session_id":"{sid}","ok":true}}').encode("utf-8")
+        sur_lo = ('{"call_id":"b3","caller":"bad","task":"SECRET_SUR_LO\\udc80",'
+                  f'"session_id":"{sid}","ok":true}}').encode("utf-8")
+        lines = [json.dumps(good1, ensure_ascii=False).encode("utf-8"),
+                 bad_utf8,
+                 json.dumps(good2, ensure_ascii=False).encode("utf-8"),
+                 sur_hi, sur_lo,
+                 json.dumps(good3, ensure_ascii=False).encode("utf-8")]
+        (st / "calls.jsonl").write_bytes(b"\n".join(lines) + b"\n")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["list", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r.stdout.encode("utf-8").decode("utf-8")
+        lj = self.strict_json(r.stdout)
+        self.assertEqual(lj["count"], 3)
+        self.assertEqual([x["task"] for x in lj["calls"]],
+                         ["good1", "good2", "good3\u2028😀"])
+        dm = {x["line"]: x for x in lj["diagnostics"]}
+        self.assertEqual(set(dm), {2, 4, 5})
+        self.assertEqual(dm[2]["kind"], "invalid_utf8")
+        self.assertEqual(dm[2]["error"], "UnicodeDecodeError")
+        self.assertEqual(dm[4]["kind"], "invalid_unicode")
+        self.assertEqual(dm[4]["error"], "UnicodeError")
+        self.assertIn("U+D800", dm[4]["message"])
+        self.assertIn("U+DC80", dm[5]["message"])
+        for secret in ("SECRET_UTF8", "SECRET_SUR_HI", "SECRET_SUR_LO"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+
+        # events with invalid UTF-8 / surrogate lines: valid result survives
+        st2 = self.home / "bad_unicode_events"
+        (st2 / "events").mkdir(parents=True)
+        call = {"call_id": "cg", "caller": "ok", "cwd": str(self.dirA),
+                "task": "task good", "session_id": sid, "ok": True,
+                "is_error": False, "result_chars": 7}
+        (st2 / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+        ev_lines = [
+            json.dumps({"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                        "session_id": sid, "tools": []}).encode("utf-8"),
+            (b'{"type":"result","is_error":false,"result":"SECRET_EV_UTF8_\xff",'
+             b'"session_id":"' + sid.encode() + b'"}'),
+            ('{"type":"result","is_error":false,"result":"SECRET_EV_SUR\\ud800",'
+             f'"session_id":"{sid}"}}').encode("utf-8"),
+            json.dumps({"type": "result", "is_error": False, "result": "goodres",
+                        "session_id": sid, "_claude_worker_call_id": "cg"}).encode(),
+        ]
+        (st2 / "events" / f"{sid}.jsonl").write_bytes(b"\n".join(ev_lines) + b"\n")
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        rs = self.run_cw(["show", sid, "--json"], env_extra=env2)
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        rs.stdout.encode("utf-8").decode("utf-8")
+        sj = self.strict_json(rs.stdout)
+        self.assertEqual(sj["results"], ["goodres"])
+        self.assertEqual(sj["call_results"][0]["status"], "matched")
+        dmap = {x["line"]: x["kind"] for x in sj["diagnostics"]}
+        self.assertEqual(dmap[2], "invalid_utf8")
+        self.assertEqual(dmap[3], "invalid_unicode")
+        for secret in ("SECRET_EV_UTF8", "SECRET_EV_SUR"):
+            self.assertNotIn(secret, rs.stdout + rs.stderr)
+
+        # live model output with lone surrogate: sanitized, valid UTF-8 JSON
+        rlive = self.run_cw(["run", "--cwd", str(self.dirA), "MODE_SURROGATE"])
+        self.assertEqual(rlive.returncode, 0, rlive.stderr)
+        rlive.stdout.encode("utf-8").decode("utf-8")
+        dl = self.strict_json(rlive.stdout)
+        self.assertTrue(dl["ok"])
+        self.assertFalse(dl["audit_ok"])
+        self.assertIn("surrogate", dl["audit_error"] or "")
+        self.assertIn("\ufffd", dl["result"])
+        self.assertEqual(_first_lone_surrogate(dl), None)
+        self.assertNotIn("\ud800", dl["result"])
+        for path_s in (self.state / "calls.jsonl", Path(dl["events"])):
+            raw = Path(path_s).read_bytes()
+            raw.decode("utf-8")
+            for line in raw.decode("utf-8").split("\n"):
+                if line:
+                    self.assertIsNone(_first_lone_surrogate(self.strict_json(line)))
+        sl = self.run_cw(["show", dl["session_id"], "--json"])
+        self.assertEqual(sl.returncode, 0, sl.stderr)
+        sl.stdout.encode("utf-8").decode("utf-8")
+        self.assertEqual(self.strict_json(sl.stdout)["results"], [dl["result"]])
+
+    def test_result_missing_and_null_attributes(self):
+        sid = "45454545-1111-2222-3333-444444444444"
+        st = self.home / "result_attrs"
+        (st / "events").mkdir(parents=True)
+        calls = [
+            {"call_id": "m1", "caller": "c", "cwd": str(self.dirA),
+             "task": "task missing", "session_id": sid, "ok": True,
+             "is_error": False, "result_chars": 4},
+            {"call_id": "m2", "caller": "c", "cwd": str(self.dirA),
+             "task": "task null", "session_id": sid, "ok": True,
+             "is_error": False, "result_chars": 4},
+            {"call_id": "m3", "caller": "c", "cwd": str(self.dirA),
+             "task": "task normal", "session_id": sid, "ok": True,
+             "is_error": False, "result_chars": 2},
+            {"call_id": "m4", "caller": "c", "cwd": str(self.dirA),
+             "task": "task error", "session_id": sid, "ok": False,
+             "is_error": True, "result_chars": 4},
+            {"call_id": "m5", "caller": "c", "cwd": str(self.dirA),
+             "task": "task error-no-text", "session_id": sid, "ok": False,
+             "is_error": True, "result_chars": 0},
+        ]
+        (st / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
+        events = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "session_id": sid,
+             "_claude_worker_call_id": "m1"},
+            {"type": "result", "is_error": False, "result": None,
+             "session_id": sid, "_claude_worker_call_id": "m2"},
+            {"type": "result", "is_error": False, "result": "ok",
+             "session_id": sid, "_claude_worker_call_id": "m3"},
+            {"type": "result", "is_error": True, "result": "boom",
+             "session_id": sid, "_claude_worker_call_id": "m4"},
+            {"type": "result", "is_error": True, "session_id": sid,
+             "_claude_worker_call_id": "m5"},
+        ]
+        ev_path = st / "events" / f"{sid}.jsonl"
+        ev_path.write_text("\n".join(json.dumps(x) for x in events) + "\n",
+                           encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sj = self.strict_json(r.stdout)
+        self.assertEqual(sj["results"], ["ok", "boom", ""])
+        self.assertNotIn("null", sj["results"])
+        statuses = [x["status"] for x in sj["call_results"]]
+        self.assertEqual(statuses, ["uncertain", "uncertain", "matched",
+                                    "matched", "matched"])
+        self.assertIsNone(sj["call_results"][0]["result"])
+        self.assertIsNone(sj["call_results"][1]["result"])
+        self.assertIn("属性缺失", sj["call_results"][0]["message"])
+        self.assertIn("null", sj["call_results"][1]["message"])
+        self.assertEqual(sj["call_results"][2]["result"], "ok")
+        self.assertEqual(sj["call_results"][3]["result"], "boom")
+        self.assertTrue(sj["call_results"][3]["is_error"])
+        self.assertEqual(sj["call_results"][4]["result"], "")
+        self.assertEqual(sj["call_results"][4]["result_kind"], "error_missing")
+        self.assertEqual([x["result_kind"] for x in sj["invalid_results"]],
+                         ["missing", "null"])
+        diag_lines = sorted(x["line"] for x in sj["diagnostics"]
+                            if x["kind"] == "invalid_result_event")
+        self.assertEqual(diag_lines, [2, 3])
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+        self.assertNotIn("result: null", rt.stdout)
+        lines = rt.stdout.split("\n")
+        pairs = []
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual([x[0] for x in pairs],
+                         ["task missing", "task null", "task normal",
+                          "task error", "task error-no-text"])
+        self.assertIn("结果无效", pairs[0][1])
+        self.assertIn("属性缺失", pairs[0][1])
+        self.assertIn("结果无效", pairs[1][1])
+        self.assertIn("null", pairs[1][1])
+        self.assertEqual(pairs[2][1], "ok")
+        self.assertEqual(pairs[3][1], "boom")
+        self.assertIn("错误事件", pairs[4][1])
+        self.assertIn("无效 result 事件", rt.stdout)
+
+    def test_session_id_contradiction_not_matched(self):
+        sid = "66666666-1111-2222-3333-444444444444"
+        other = "77777777-1111-2222-3333-444444444444"
+        st = self.home / "sid_contradiction"
+        (st / "events").mkdir(parents=True)
+        call = {"call_id": "cid7", "caller": "c", "cwd": str(self.dirA),
+                "task": "task7", "session_id": sid, "ok": True,
+                "is_error": False, "result_chars": 6}
+        (st / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+        events = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "result": "ans7ok",
+             "session_id": other, "_claude_worker_call_id": "cid7"},
+        ]
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events) + "\n", encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sj = self.strict_json(r.stdout)
+        self.assertEqual(sj["results"], ["ans7ok"])
+        self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+        self.assertIsNone(sj["call_results"][0]["result"])
+        self.assertIn("session_id", sj["call_results"][0]["message"])
+        self.assertEqual(len(sj["unassigned_results"]), 1)
+        self.assertIn("session_id", sj["unassigned_results"][0]["reason"])
+        self.assertTrue(any(x["kind"] == "session_mismatch"
+                            for x in sj.get("diagnostics", [])))
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+        lines = rt.stdout.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                self.assertIn("关联不确定", lines[i + 1])
+        self.assertIn("无法确认归属", rt.stdout)
+
+        # legacy init with contradictory session_id must not match either
+        sid2 = "67676767-1111-2222-3333-444444444444"
+        st2 = self.home / "sid_contradiction_legacy"
+        (st2 / "events").mkdir(parents=True)
+        (st2 / "sessions").mkdir()
+        call2 = dict(call, call_id="leg8", session_id=sid2, result_chars=6)
+        (st2 / "calls.jsonl").write_text(json.dumps(call2) + "\n", encoding="utf-8")
+        (st2 / "sessions" / f"{sid2}.json").write_text(json.dumps({
+            "session_id": sid2, "original_cwd": str(self.dirA),
+            "call_ids": ["leg8"]}), encoding="utf-8")
+        ev2 = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": other, "tools": []},
+            {"type": "result", "is_error": False, "result": "ans8ok",
+             "session_id": sid2},
+        ]
+        (st2 / "events" / f"{sid2}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in ev2) + "\n", encoding="utf-8")
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        sj2 = self.strict_json(self.run_cw(["show", sid2, "--json"],
+                                           env_extra=env2).stdout)
+        self.assertEqual(sj2["call_results"][0]["status"], "uncertain")
+        self.assertEqual(len(sj2["unassigned_results"]), 1)
+        self.assertIn("session_id", sj2["unassigned_results"][0]["reason"])
+
+
 class TestDoctor(Base):
     def test_doctor_json_pass_and_checks(self):
         self.make_skills()
@@ -2218,6 +2725,187 @@ class TestDoctor(Base):
         self.assertEqual(r_txt.returncode, 1)
         self.assertEqual(snapshot(st), before)
         self.assertEqual(self.fake_entries(), [])
+
+    def test_invalid_utf8_config_rejected(self):
+        self.make_skills()
+        bindir = self._discoverable_fake_bin()
+        badcfg = self.home / "bad_utf8.toml"
+        badcfg.write_bytes(b'allowed_roots = ["\xff\xfe"]\n')
+        st = self.home / "state_bad_utf8"
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st),
+               "CLAUDE_WORKER_CONFIG": str(badcfg)}
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "x"],
+                        env_extra=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d = self._strict_json(r.stdout)
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["is_error"])
+        self.assertEqual(d["error_code"], "INVALID_CONFIG")
+        self.assertIn("UTF-8", d["error"])
+        self.assertTrue(d["dry_run"])
+        self.assertEqual(self.fake_entries(), [])
+        self.assertFalse(st.exists())
+
+        denv = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(st),
+                "CLAUDE_WORKER_CONFIG": str(badcfg)}
+        rd = self.run_cw(["doctor", "--json"], env_extra=denv)
+        self.assertEqual(rd.returncode, 1, rd.stdout + rd.stderr)
+        dd = self._strict_json(rd.stdout)
+        self.assertEqual(dd["overall"], "FAIL")
+        checks = {c["name"]: c for c in dd["checks"]}
+        self.assertEqual(checks["config"]["status"], "FAIL")
+        self.assertIn("UTF-8", checks["config"]["message"])
+        self.assertIn("skipped: invalid config", checks["probe"]["message"])
+        self.assertNotIn("probe", dd)
+        self.assertNotIn("model", checks)
+        self.assertEqual(self.fake_entries(), [])
+        self.assertFalse(st.exists())
+        rtxt = self.run_cw(["doctor"], env_extra=denv)
+        self.assertEqual(rtxt.returncode, 1)
+        self.assertIn("FAIL config:", rtxt.stdout)
+        self.assertIn("skipped: invalid config", rtxt.stdout)
+        self.assertEqual(self.fake_entries(), [])
+        self.assertFalse(st.exists())
+
+        ex = self.home / "state_bad_utf8_existing"
+        ex.mkdir()
+        (ex / "calls.jsonl").write_text('{"keep": 1}\n', encoding="utf-8")
+        os.chmod(ex, 0o755)
+        os.chmod(ex / "calls.jsonl", 0o644)
+
+        def snap():
+            return {str(p): (p.stat().st_mode, p.stat().st_mtime_ns,
+                             p.stat().st_ctime_ns,
+                             p.read_bytes() if p.is_file() else None)
+                    for p in (ex, ex / "calls.jsonl")}
+
+        before = snap()
+        denv_ex = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(ex),
+                   "CLAUDE_WORKER_CONFIG": str(badcfg)}
+        r_ex = self.run_cw(["doctor", "--json"], env_extra=denv_ex)
+        self.assertEqual(r_ex.returncode, 1)
+        self.assertEqual(snap(), before)
+        self.assertEqual(self.fake_entries(), [])
+
+    def test_invalid_allowed_roots_skips_probe_and_state(self):
+        self.make_skills()
+        bindir = self._discoverable_fake_bin()
+        notdir = self.root / "not-a-dir.txt"
+        notdir.write_text("x", encoding="utf-8")
+        cases = {
+            "missing": 'allowed_roots = ["/no/such/cw126/root"]\n',
+            "file": f'allowed_roots = ["{notdir}"]\n',
+            "mixed": f'allowed_roots = ["{self.root}", "/no/such/cw126/mixed"]\n',
+        }
+
+        def probe_entries():
+            return [e for e in self.fake_entries()
+                    if "-p" in e.get("argv", []) or "--print" in e.get("argv", [])]
+
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.cfg_path.write_text(text, encoding="utf-8")
+                st = self.home / f"state_roots_{name}"
+                if self.fake_log.exists():
+                    self.fake_log.unlink()
+                env = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(st)}
+                r = self.run_cw(["doctor", "--json"], env_extra=env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                d = self._strict_json(r.stdout)
+                self.assertEqual(d["overall"], "FAIL")
+                checks = {c["name"]: c for c in d["checks"]}
+                self.assertEqual(checks["config"]["status"], "PASS")
+                self.assertEqual(checks["allowed_roots"]["status"], "FAIL")
+                self.assertIn("skipped: invalid allowed_roots",
+                              checks["probe"]["message"])
+                self.assertNotEqual(checks["probe"]["status"], "PASS")
+                self.assertIn("no state changes",
+                              checks["state_permissions"]["message"])
+                self.assertNotIn("probe", d)
+                self.assertEqual(probe_entries(), [])
+                self.assertFalse(st.exists())
+                if name == "missing":
+                    self.assertIn("/no/such/cw126/root",
+                                  checks["allowed_roots"]["message"])
+                if name == "file":
+                    self.assertIn(str(notdir), checks["allowed_roots"]["message"])
+                    self.assertIn("not a directory",
+                                  checks["allowed_roots"]["message"])
+                rt = self.run_cw(["doctor", "--no-probe"], env_extra=env)
+                self.assertEqual(rt.returncode, 1)
+                self.assertIn("FAIL allowed_roots:", rt.stdout)
+                self.assertIn("skipped: invalid allowed_roots", rt.stdout)
+                self.assertIn("doctor: FAIL", rt.stdout)
+                self.assertEqual(probe_entries(), [])
+                self.assertFalse(st.exists())
+
+        # existing state must not be created/chmod/touched when roots invalid
+        self.cfg_path.write_text('allowed_roots = ["/no/such/cw126/existing"]\n',
+                                 encoding="utf-8")
+        ex = self.home / "state_roots_existing"
+        (ex / "events").mkdir(parents=True)
+        os.chmod(ex, 0o755)
+        os.chmod(ex / "events", 0o755)
+        (ex / "calls.jsonl").write_text('{"keep": 1}\n', encoding="utf-8")
+        os.chmod(ex / "calls.jsonl", 0o644)
+        (ex / "events" / "old.jsonl").write_text('{"x": 1}\n', encoding="utf-8")
+        os.chmod(ex / "events" / "old.jsonl", 0o644)
+
+        def snap(root):
+            out = {}
+
+            def rec(p):
+                s = os.lstat(p)
+                if stat.S_ISDIR(s.st_mode):
+                    out[str(p)] = ("dir", stat.S_IMODE(s.st_mode),
+                                   s.st_mtime_ns, s.st_ctime_ns)
+                    for n in sorted(os.listdir(p)):
+                        rec(os.path.join(p, n))
+                else:
+                    out[str(p)] = ("file", stat.S_IMODE(s.st_mode),
+                                   s.st_mtime_ns, s.st_ctime_ns,
+                                   Path(p).read_bytes())
+
+            rec(str(root))
+            return out
+
+        before = snap(ex)
+        if self.fake_log.exists():
+            self.fake_log.unlink()
+        env_ex = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(ex)}
+        r_ex = self.run_cw(["doctor", "--json"], env_extra=env_ex)
+        self.assertEqual(r_ex.returncode, 1)
+        self.assertEqual(snap(ex), before)
+        self.assertEqual(probe_entries(), [])
+        r_ex2 = self.run_cw(["doctor", "--no-probe", "--json"], env_extra=env_ex)
+        self.assertEqual(r_ex2.returncode, 1)
+        self.assertEqual(snap(ex), before)
+        self.assertEqual(probe_entries(), [])
+
+        # missing config file still uses defaults and keeps normal behavior
+        self.cfg_path.unlink()
+        if self.fake_log.exists():
+            self.fake_log.unlink()
+        stm = self.home / "state_missing_cfg_normal"
+        env_m = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(stm)}
+        rm = self.run_cw(["doctor", "--no-probe", "--json"], env_extra=env_m)
+        self.assertEqual(rm.returncode, 0, rm.stdout + rm.stderr)
+        dm = self._strict_json(rm.stdout)
+        self.assertEqual(dm["overall"], "PASS")
+        cm = {c["name"]: c for c in dm["checks"]}
+        self.assertEqual(cm["config"]["status"], "PASS")
+        self.assertIn("not found; using defaults", cm["config"]["message"])
+        self.assertIn("skipped (--no-probe)", cm["probe"]["message"])
+        self.assertEqual(probe_entries(), [])
+        if self.fake_log.exists():
+            self.fake_log.unlink()
+        rn = self.run_cw(["doctor", "--json"], env_extra=env_m)
+        self.assertEqual(rn.returncode, 0, rn.stdout + rn.stderr)
+        dn = self._strict_json(rn.stdout)
+        self.assertEqual(dn["overall"], "PASS")
+        self.assertEqual(dn["probe"]["status"], "PASS")
+        self.assertEqual(dn["probe"]["model"], "fake-model")
+        self.assertEqual(len(probe_entries()), 1)
 
 
 if __name__ == "__main__":
