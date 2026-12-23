@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.3**（2026-12-23 工程化升级 + 验收补丁 + Codex 验收改进 + 稳定性修复，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.4**（2026-12-23 工程化升级 + 验收补丁 + Codex 验收改进 + 稳定性修复，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -89,7 +89,7 @@ claude-worker doctor --json
 
 - `--add-dir DIR`：让 Worker 额外读取另一个目录（推荐：`--cwd` 设为算例或项目目录，再用 `--add-dir` 补充关联源码目录，不要把 `--cwd` 设成过宽的祖先目录）。每个目录都用 realpath 校验：不存在/不是目录报 `INVALID_CWD`（exit 2，不启动子进程），不在 `allowed_roots` 内报 `CWD_NOT_ALLOWED`（exit 2，不启动子进程）；与 `cwd` 相同或重复的目录去重后忽略。敏感路径 `deny_paths`/`deny_name_globs` 仍然生效。`calls.jsonl`、`sessions/<sid>.json` 和返回 JSON 的 `add_dirs` 字段都会记录它；`resume` 不传 `--add-dir` 时从会话元数据恢复并重新校验，显式传入则以新值为准并更新记录。
 - `--clear-add-dirs`：`resume` 时清除继承的 `add_dirs`（不能与 `--add-dir` 同时使用）。
-- `--dry-run`：只做参数/目录/配置/权限/二进制等预检并输出计划（`dry_run: true`、`would_run`、`state`），不启动 Worker、不发起模型请求、不写审计记录、不创建状态目录。
+- `--dry-run`：只做参数/目录/配置/权限/二进制等预检并输出计划（`dry_run: true`、`would_run`、`state`），不启动 Worker、不发起模型请求、不写审计记录、不创建状态目录。状态预检与正常执行共享规则：检查 `STATE_DIR` 与必要子目录（`events`/`transcripts`/`sessions`/`locks`/`slots`）以及固定审计文件（`calls.jsonl`、`calls.jsonl.1`）的结构、属主与类型；缺失目录允许（dry-run 不创建，正常执行创建并收紧为 700），仅权限过宽作为 warning 列入 `state.permission_problems` 并允许通过，普通文件占位/符号链接/非本人所有等结构性问题是致命 `AUDIT_ERROR`。
 - **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
 
 返回 JSON（成功与失败结构一致，缺失值为 `null`）：
@@ -116,11 +116,11 @@ claude-worker doctor --json
 
 - 退出码：`0` 成功；`1` 运行失败（超时 / 模型错误 / 结果缺失 / session 不一致 / 被信号中断）；`2` 预检失败（参数、配置、目录护栏、写保护、锁/排队、二进制缺失等）；`3` 内部错误。
 - `total_cost_usd` / `estimated_cost_usd` 是 Claude Code 客户端按 Anthropic 计价做的**估算**，走第三方网关（如 DeepSeek）时不是实际账单金额。
-- `--dry-run` 在相同字段基础上返回 `dry_run: true`、`would_run`（binary/cwd/add_dirs/readonly/resumed/超时/预算等计划）与 `state`（状态目录存在性与权限问题列表），不触发模型。
+- `--dry-run` 在相同字段基础上返回 `dry_run: true`、`would_run`（binary/cwd/add_dirs/readonly/resumed/超时/预算等计划）与 `state`（状态目录存在性与权限问题列表），不触发模型；状态目录结构/必要子目录/固定审计文件异常与正常执行一样返回 `AUDIT_ERROR`（exit 2）。
 
 ## 5. 配置字段及默认值
 
-`~/.config/claude-worker/config.toml`（严格校验：未知键、重复键、类型错误、非法范围都会报错并指出行号；布尔值必须是未加引号的 `true`/`false`，`allow_write = "false"` 会被拒绝而不是误开写入）：
+`~/.config/claude-worker/config.toml`（严格校验：未知键、重复键、类型错误、非法范围都会报错并指出行号；布尔值必须是未加引号的 `true`/`false`，`allow_write = "false"` 会被拒绝而不是误开写入；数值字段必须是有限数值，`NaN`/`±Inf`/指数溢出（如 `1.0e999`）/过大的整数会被 `INVALID_CONFIG` 拒绝；`doctor --timeout` 等 CLI 数值参数也要求有限且满足范围，非法返回 `INVALID_ARGS`）：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -211,8 +211,8 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 
 | error_code | 含义 | 退出码 |
 |---|---|---|
-| `INVALID_CONFIG` | 配置文件解析/校验失败（含行号） | 2 |
-| `INVALID_ARGS` | 参数错误 / 缺任务 | 2 |
+| `INVALID_CONFIG` | 配置文件解析/校验失败（含行号；数值须有限，拒绝 NaN/Inf/溢出） | 2 |
+| `INVALID_ARGS` | 参数错误 / 缺任务 / 非法数值（含 `doctor --timeout`） | 2 |
 | `INVALID_CWD` | cwd 或 `--add-dir` 不存在/非法/无法确定历史会话原始目录（需显式 `--cwd`） | 2 |
 | `CWD_NOT_ALLOWED` | cwd 或 `--add-dir` 不在 allowed_roots 内（含符号链接逃逸） | 2 |
 | `WRITE_DISABLED` | 请求 `--write` 但 `allow_write=false` | 2 |
@@ -223,7 +223,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 | `SESSION_BUSY` | 同一会话正在被另一个 resume 使用 | 2 |
 | `QUEUE_TIMEOUT` | 等待并发槽位超时 | 2 |
 | `BINARY_NOT_FOUND` | 找不到 claude 可执行文件 | 2 |
-| `AUDIT_ERROR` | 状态/审计目录异常（符号链接、非本人所有、权限无法收紧等） | 2 |
+| `AUDIT_ERROR` | 状态/审计目录异常（必要目录或固定审计文件被普通文件/目录/符号链接占用、非本人所有、权限无法收紧等） | 2 |
 | `TOTAL_TIMEOUT` | 总超时 | 1 |
 | `STALL_TIMEOUT` | 无实质进展超时（心跳不算进展） | 1 |
 | `MODEL_ERROR` | Worker 返回 is_error 或非零退出 | 1 |
@@ -236,7 +236,8 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 
 ## 14. 常见问题排查
 
-- **`doctor` 报 config FAIL**：按提示的行号和原因修 `~/.config/claude-worker/config.toml`；注意布尔值不要加引号。
+- **`doctor` 报 config FAIL**：按提示的行号和原因修 `~/.config/claude-worker/config.toml`；注意布尔值不要加引号，数值字段不要写 `NaN`/`Inf` 或溢出的指数。
+- **`doctor --timeout` 非法**：`--timeout` 必须是有限正数（如 `0.5`、`10`、`180`）；`-1`、`0`、`nan`、`inf`、`1e999` 会在启动任何 Claude CLI 子进程之前返回 `INVALID_ARGS`（exit 2，`doctor --json` 输出可解析的错误 JSON；`--no-probe` 与非法 timeout 同时使用时仍会校验）。
 - **`claude binary not found`**：`which claude` 确认 PATH；或配置 `binary` 绝对路径；升级 Claude Code 后先跑 `claude-worker doctor`。
 - **认证 / 401 / 模型异常**：确认 Claude Code 自己能跑（`claude -p "ok" --output-format json`）；wrapper 复用 `~/.claude/settings.json` 的模型与凭据。
 - **超时与宿主命令超时**：`run`/`resume` 同步阻塞，最坏约 `queue_timeout_s + total_timeout_s`。宿主命令超时要大于 `--timeout` 加排队余量（`--timeout 600` 时宿主至少 900000 ms），或后台执行后用 `show`/`list` 轮询；被宿主杀掉的调用记录为 `INTERRUPTED`。`CLAUDE_CODE_EFFORT_LEVEL` 太高会变慢；心跳不断但无进展仍会触发 `STALL_TIMEOUT`（设计如此）。
@@ -306,7 +307,7 @@ EOF
 python3 -m unittest tests.test_claude_worker -v
 ```
 
-离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身）覆盖配置严格校验、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、HTML 转义与脱敏、list/show、doctor 异常等；不产生真实模型请求。
+离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 57 项）覆盖配置严格校验与数值溢出/非有限值、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数与超时校验等；不产生真实模型请求。
 
 ## License
 

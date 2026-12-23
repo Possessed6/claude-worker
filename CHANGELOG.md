@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2.4 — 2026-12-23
+- Stability fixes from v1.2.3 acceptance:
+  - Shared side-effect-free state inspection (`inspect_state_layout` / `inspect_state_tree`):
+    `--dry-run` validates `STATE_DIR`, required subdirs (`events`, `transcripts`, `sessions`,
+    `locks`, `slots`) and fixed audit files (`calls.jsonl`, `calls.jsonl.1`) with the same
+    `AUDIT_ERROR` semantics as normal execution (exit 2, `ok=false`, `is_error=true`,
+    `dry_run=true` on dry-run). Missing dirs stay allowed for dry-run and are created/chmodded
+    by normal runs; normal execution re-checks layout after creation.
+  - Structured `severity`/`code`/`path`/`message` classification replaces substring matching on
+    `"too open"`: permission-too-open findings are warnings only; symlinks/ownership/wrong file
+    types are fatal and take precedence regardless of path names (spaces, Unicode, or literal
+    `"too open"` in the path). `state.permission_problems` readable message list is preserved.
+  - Config numeric validation rejects NaN/±Inf, exponent overflow (`1.0e999`), oversized
+    integers and booleans in numeric fields across all numeric keys with line/key/reason
+    (`INVALID_CONFIG`, exit 2) before worker/state/audit side effects. JSON output uses
+    `allow_nan=False` plus non-finite sanitization (`null`) for payload/events/calls/doctor,
+    so malformed model event values do not make audit records unreadable.
+  - `doctor --timeout` reuses `_validate_cli_number` (finite and > 0) before any Claude CLI
+    subprocess (`--version`/`--help`/probe); invalid values return `INVALID_ARGS` exit 2.
+    `doctor --json` emits parseable error JSON with `error_code`/`error`; text mode prints a
+    concise stderr message; `--no-probe` with invalid timeout is still validated; valid
+    `--no-probe` does not trigger a model probe.
+- Tests: 57 offline tests (new: `test_dry_run_rejects_invalid_state_subdirs`,
+  `test_dry_run_permission_classification`, `test_config_numeric_overflow`,
+  `test_doctor_invalid_timeout`).
+
 ## v1.2.3 — 2026-12-23
 - Stability fixes from v1.2.2 acceptance:
   - Separate persisted session `add_dirs` from per-call effective `add_dirs`: a temporary
