@@ -7930,14 +7930,30 @@ def _monitor_brief_text(report, state):
     lines.append(f"[{report['monitor_id']}] {report['kind']} report r-{report['report_seq']:06d} "
                  f"at {report['created_at']}")
     lines.append(f"状态: monitor={report['monitor_status']} simulation={report['simulation_status']} "
-                 f"data={report['data_status']} severity={report['severity']}")
+                 f"data={report['data_status']} severity={report['severity']} "
+                 f"coverage={report.get('coverage_credibility')}")
+    rinfo = report.get("rules") or {}
+    lines.append(f"规则: required={rinfo.get('required')} status={rinfo.get('status')} "
+                 f"generation={rinfo.get('generation')} version_id={rinfo.get('version_id')} "
+                 f"sha256={rinfo.get('sha256')} error={rinfo.get('error')}")
+    auth = report.get("authorization") or {}
+    if auth and (not auth.get("ok", True) or auth.get("config_error")):
+        lines.append(f"授权: FAILED errors={auth.get('errors')} "
+                     f"config_error={auth.get('config_error')}")
     sim = report["simulation"]
     lines.append(f"进度: Time={sim.get('physical_time')} iteration={sim.get('iteration')} "
                  f"phase={sim.get('phase')} pid={sim.get('pid')} end_seen={sim.get('end_seen')} "
+                 f"end_sources={sim.get('end_sources')} "
+                 f"sources_not_ended={sim.get('sources_not_ended')} "
                  f"progress={sim.get('progress_state')} "
                  f"lines_per_s={sim.get('lines_per_s_total')} "
                  f"no_growth_checks={sim.get('no_growth_checks')} "
                  f"eta={(sim.get('eta_s') if sim.get('eta_s') is not None else 'unknown')}")
+    for src, ss in (sim.get("source_states") or {}).items():
+        lines.append(f"  source_state {src}: gen={ss.get('generation')} "
+                     f"Time={ss.get('physical_time')} iteration={ss.get('iteration')} "
+                     f"phase={ss.get('phase')} end={ss.get('end_seen')} "
+                     f"end_line={ss.get('end_line')} auth_ok={ss.get('authorization_ok')}")
     s = report["summary"]
     lines.append(f"异常: total={s['anomalies_total']} active={s['anomalies_active']} "
                  f"recovered={s['anomalies_recovered']} counts={s['anomaly_counts_by_severity']} "
@@ -7981,6 +7997,10 @@ def _monitor_brief_text(report, state):
     else:
         lines.append("残差观测: unavailable (no residual lines parsed)")
     c = report["coupling"]
+    if c.get("missing_rule_observations"):
+        lines.append("规则缺失观测: " + "; ".join(
+            f"{m.get('source')}#g{m.get('generation')}:{m.get('rule')}({m.get('reason')})"
+            for m in (c.get("missing_rule_observations") or [])[:20]))
     if c.get("observed_rule_metrics"):
         parts = []
         for n, m in c["observed_rule_metrics"].items():
@@ -9024,6 +9044,18 @@ def _monitor_status_dict(state, root, alive):
         "gaps_count": len(state.get("gaps") or []),
         "logs": state.get("spec", {}).get("logs"),
         "rules_path": state.get("spec", {}).get("rules_path"),
+        "rules": state.get("rules"),
+        "rules_generation": state.get("rules_generation"),
+        "rules_observation": state.get("rules_observation"),
+        "authorization": state.get("authorization"),
+        "coverage_credibility": state.get("coverage_credibility"),
+        "drain_incomplete": state.get("drain_incomplete"),
+        "drain_backlog_bytes": state.get("drain_backlog_bytes"),
+        "source_states": state.get("source_states"),
+        "end_sources": state.get("end_sources"),
+        "sources_not_ended": state.get("sources_not_ended"),
+        "model_skipped": state.get("model_skipped"),
+        "scheduler": state.get("scheduler"),
         "stop_conditions": {
             "duration_s": state.get("spec", {}).get("duration_s"),
             "max_checks": state.get("spec", {}).get("max_checks"),
