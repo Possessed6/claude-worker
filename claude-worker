@@ -5217,6 +5217,9 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
                                   "log path is not a regular file")
         out["gap_events"].append(gap)
         return out
+    fs["log_mtime_epoch"] = float(st.st_mtime)
+    fs["log_mtime"] = _monitor_iso(st.st_mtime)
+    fs["log_size"] = int(st.st_size)
     ident = [int(st.st_dev), int(st.st_ino)]
     previous_inode = fs.get("inode")
     reset_for_rotation = False
@@ -5428,14 +5431,16 @@ def _monitor_update_derived(state, alive=True, now=None):
     else:
         sim_status = "running"
     anomalies = state.get("anomalies") or []
+    rule_names = state.get("rule_metric_names") or []
+    missing_rules = [n for n in rule_names if n not in (state.get("metrics") or {})]
     if anomalies:
         sev = max((a.get("severity") for a in anomalies),
                   key=lambda s: MONITOR_SEVERITY_RANK.get(s, 0))
         if sev in ("normal", "note") and (data_status in ("missing", "unreadable")
-                                           or recognized == 0):
+                                           or recognized == 0 or missing_rules):
             sev = "unknown"
     else:
-        if data_status in ("missing", "unreadable") or recognized == 0:
+        if data_status in ("missing", "unreadable") or recognized == 0 or missing_rules:
             sev = "unknown"
         else:
             sev = "normal"
@@ -5527,6 +5532,8 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
             "rotations": fs.get("rotations"), "truncations": fs.get("truncations"),
             "missing_since": fs.get("missing_since"),
             "last_read_at": fs.get("last_read_at"),
+            "log_mtime": fs.get("log_mtime"),
+            "log_size": fs.get("log_size"),
             "last_read_range": fs.get("last_read_range"),
             "read_ranges": (fs.get("read_ranges") if full else
                             (fs.get("read_ranges") or [])[-5:]),
@@ -5607,12 +5614,33 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "monitor_health": "error" if int(state.get("monitor_errors", 0)) > 0
         else ("paused" if state.get("paused") else "ok"),
     }
+    active_elapsed_val = max(0.001, _monitor_active_elapsed(state, now))
+    no_growth = int(state.get("no_growth_checks", 0))
+    if sim_status == "finished":
+        progress_state = "finished"
+    elif sim_status in ("unknown",):
+        progress_state = "unknown"
+    elif int(state.get("last_check_lines_processed") or 0) > 0 or state.get("last_growth_epoch") and (
+            now - float(state.get("last_growth_epoch") or 0)) <= max(1.0, 3.0 * float(spec.get("interval_s") or 120.0)):
+        progress_state = "advancing"
+    elif no_growth >= 3:
+        progress_state = "no_recent_growth"
+    else:
+        progress_state = "unknown_or_idle"
+    eta_hint = ("unavailable: no target physical time/end time configured")
     simulation_info = {
         "status": sim_status,
+        "progress_state": progress_state,
+        "progress_note": ("log growth/no-growth is not proof of solver health; "
+                          "long compute phases may legitimately write nothing"),
         "data_status": data_status,
         "severity": severity,
+        "severity_label_zh": {
+            "normal": "正常", "note": "注意", "abnormal": "异常",
+            "critical": "紧急", "unknown": "未知"}.get(severity, severity),
         "physical_time": state.get("physical_time"),
         "physical_time_unit": None,
+        "time_step_deltaT": metric_view.get("deltaT"),
         "iteration": state.get("iteration"),
         "phase": state.get("phase"),
         "end_seen": bool(state.get("end_seen")),
@@ -5621,6 +5649,15 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "pid": spec.get("pid"),
         "pid_exited": bool(state.get("pid_exited")),
         "pid_exited_at": state.get("pid_exited_at"),
+        "last_log_activity_at": state.get("last_growth_at"),
+        "seconds_since_last_log_growth": (round(max(0.0, now - float(state["last_growth_epoch"])), 3)
+                                          if state.get("last_growth_epoch") else None),
+        "no_growth_checks": no_growth,
+        "lines_per_s_total": round(int(state.get("lines_read_total", 0)) / active_elapsed_val, 4),
+        "last_check_lines_processed": state.get("last_check_lines_processed"),
+        "last_check_bytes_processed": state.get("last_check_bytes_processed"),
+        "eta_s": None,
+        "eta_note": eta_hint,
         "time_rollbacks": state.get("time_rollbacks"),
         "last_final_reason": state.get("final_reason"),
     }
@@ -6046,13 +6083,25 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
     all_rec_events = []
     all_gap_events = []
     max_backlog = 0
+    lines_delta = 0
+    bytes_delta = 0
     for source in (state.get("spec") or {}).get("logs") or []:
         res = _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now)
         all_anom_events.extend(res.get("anomaly_events") or [])
         all_rec_events.extend(res.get("recovered_events") or [])
         all_gap_events.extend(res.get("gap_events") or [])
         max_backlog = max(max_backlog, int(res.get("backlog_bytes") or 0))
+        lines_delta += int(res.get("lines_processed") or 0)
+        bytes_delta += int(res.get("bytes_processed") or 0)
     state["checks"] = int(state.get("checks", 0)) + 1
+    state["last_check_lines_processed"] = lines_delta
+    state["last_check_bytes_processed"] = bytes_delta
+    if lines_delta > 0 or bytes_delta > 0:
+        state["last_growth_at"] = _monitor_iso(now)
+        state["last_growth_epoch"] = now
+        state["no_growth_checks"] = 0
+    else:
+        state["no_growth_checks"] = int(state.get("no_growth_checks", 0)) + 1
     state["last_check_at"] = _monitor_iso(now)
     state["next_check_at"] = now + float(state["spec"].get("interval_s") or 120.0)
     state["backlog_bytes"] = max_backlog
@@ -7003,10 +7052,16 @@ def cmd_monitor_status(args, cfg):
 
 
 def cmd_monitor_list(args, cfg):
-    _monitor_check_state_root_no_create()
-    mroot = STATE_DIR / "monitors"
     items = []
-    if mroot.is_dir():
+    mroot = STATE_DIR / "monitors"
+    if STATE_DIR.exists() and not STATE_DIR.is_symlink():
+        try:
+            st0 = os.lstat(str(STATE_DIR))
+            if stat.S_ISLNK(st0.st_mode) or not stat.S_ISDIR(st0.st_mode) or st0.st_uid != os.getuid():
+                raise WorkerError("AUDIT_ERROR", f"invalid state directory: {STATE_DIR}")
+        except OSError as e:
+            raise WorkerError("AUDIT_ERROR", f"cannot stat state directory: {e}")
+    if mroot.is_dir() and not mroot.is_symlink():
         for d in sorted(mroot.iterdir(), key=lambda p: p.name):
             if not d.is_dir() or d.is_symlink():
                 continue
