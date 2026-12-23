@@ -2550,10 +2550,25 @@ def validate_session_arg(s):
     return s
 
 
-def _validate_legacy_pair(call, entry, init=None, require_evidence=False):
+def _validate_legacy_pair(call, entry, init=None, require_evidence=False, sid=None):
     checks = 0
     if not isinstance(call, dict):
         return False, "调用记录无效"
+    ev_sid = entry.get("session_id")
+    init_sid = init.get("session_id") if isinstance(init, dict) else None
+    call_sid = call.get("session_id")
+    if isinstance(ev_sid, str) and ev_sid:
+        if isinstance(sid, str) and sid and ev_sid != sid:
+            return False, "事件 session_id 与当前会话不一致"
+        if isinstance(call_sid, str) and call_sid and ev_sid != call_sid:
+            return False, "事件 session_id 与调用记录 session_id 不一致"
+        checks += 1
+    if isinstance(init_sid, str) and init_sid:
+        if isinstance(sid, str) and sid and init_sid != sid:
+            return False, "init 事件 session_id 与当前会话不一致"
+        if isinstance(call_sid, str) and call_sid and init_sid != call_sid:
+            return False, "init 事件 session_id 与调用记录 session_id 不一致"
+        checks += 1
     entry_err = entry.get("is_error")
     call_err = call.get("is_error")
     if isinstance(entry_err, bool) and isinstance(call_err, bool):
@@ -2567,7 +2582,7 @@ def _validate_legacy_pair(call, entry, init=None, require_evidence=False):
         if call_ok == (not entry_err):
             checks += 1
     rc = call.get("result_chars")
-    text_len = len(entry.get("text", ""))
+    text_len = len(entry.get("text") or "")
     if type(rc) is int and rc >= 0:
         if text_len != rc:
             return False, f"result 长度不一致（事件 {text_len}，调用记录 {rc}）"
@@ -2588,49 +2603,150 @@ def _validate_legacy_pair(call, entry, init=None, require_evidence=False):
     return True, None
 
 
-def align_show_results(ev_path, sid, calls, ctx, diagnostics):
+def align_show_results(ev_path, sid, calls, meta, diagnostics):
     results = []
+    invalid_results = []
     segments = []
     unsegmented = []
     seen_call_ids = set()
     current = None
+
+    def add_semantic_diag(kind, error_name, lineno, message):
+        if diagnostics is None:
+            return
+        fname = str(ev_path) if ev_path is not None else ""
+        diagnostics.append({
+            "file": _sanitize_text(fname),
+            "line": lineno,
+            "kind": kind,
+            "error": error_name,
+            "message": _sanitize_text(f"{fname} line {lineno}: {message}"),
+        })
+
+    def check_session(entry_or_sid, call=None, init_sid=None):
+        ev_sid = entry_or_sid.get("session_id") if isinstance(entry_or_sid, dict) else entry_or_sid
+        if isinstance(ev_sid, str) and ev_sid:
+            if isinstance(sid, str) and sid and ev_sid != sid:
+                return False, "事件 session_id 与当前会话不一致"
+            if isinstance(call, dict):
+                csid = call.get("session_id")
+                if isinstance(csid, str) and csid and ev_sid != csid:
+                    return False, "事件 session_id 与调用记录 session_id 不一致"
+        if isinstance(init_sid, str) and init_sid:
+            if isinstance(sid, str) and sid and init_sid != sid:
+                return False, "init 事件 session_id 与当前会话不一致"
+            if isinstance(call, dict):
+                csid = call.get("session_id")
+                if isinstance(csid, str) and csid and init_sid != csid:
+                    return False, "init 事件 session_id 与调用记录 session_id 不一致"
+        return True, None
+
     if ev_path is not None and ev_path.is_file() and not ev_path.is_symlink():
         for lineno, msg in iter_jsonl_records(ev_path, diagnostics):
             cid = msg.get("_claude_worker_call_id")
             if isinstance(cid, str) and cid:
                 seen_call_ids.add(cid)
+            ev_sid = msg.get("session_id") or msg.get("sessionId")
+            if not isinstance(ev_sid, str) or not ev_sid:
+                ev_sid = None
             if msg.get("type") == "system" and msg.get("subtype") == "init":
-                current = {"init": msg, "line": lineno, "results": []}
+                current = {"init": msg, "line": lineno, "results": [],
+                           "session_id": ev_sid}
                 segments.append(current)
             elif msg.get("type") == "result":
-                r = msg.get("result")
-                text = r if isinstance(r, str) else dumps_json(r, ensure_ascii=False)
-                ierr = msg.get("is_error")
-                entry = {
-                    "index": len(results),
-                    "text": text,
-                    "is_error": ierr if isinstance(ierr, bool) else None,
-                    "call_id": cid if isinstance(cid, str) and cid else None,
-                    "line": lineno,
-                }
-                results.append(entry)
-                if current is not None:
-                    current["results"].append(entry)
+                ierr_raw = msg.get("is_error")
+                ierr = ierr_raw if isinstance(ierr_raw, bool) else None
+                has_result = "result" in msg
+                rval = msg.get("result") if has_result else None
+                if has_result and isinstance(rval, str):
+                    valid, text, kind = True, rval, "text"
+                elif has_result and rval is None:
+                    if ierr is True:
+                        valid, text, kind = True, "", "error_null"
+                    else:
+                        valid, text, kind = False, None, "null"
+                elif has_result:
+                    valid, text, kind = True, dumps_json(rval, ensure_ascii=False), "json_value"
                 else:
-                    unsegmented.append(entry)
+                    if ierr is True:
+                        valid, text, kind = True, "", "error_missing"
+                    else:
+                        valid, text, kind = False, None, "missing"
+                if valid:
+                    entry = {
+                        "index": len(results),
+                        "text": text,
+                        "is_error": ierr,
+                        "call_id": cid if isinstance(cid, str) and cid else None,
+                        "line": lineno,
+                        "session_id": ev_sid,
+                        "result_kind": kind,
+                    }
+                    results.append(entry)
+                    if current is not None:
+                        current["results"].append(entry)
+                    else:
+                        unsegmented.append(entry)
+                else:
+                    reason = "result 属性缺失" if kind == "missing" else "result 显式为 null"
+                    invalid_results.append({
+                        "line": lineno,
+                        "call_id": cid if isinstance(cid, str) and cid else None,
+                        "session_id": ev_sid,
+                        "result_kind": kind,
+                        "reason": reason,
+                    })
+                    add_semantic_diag(
+                        "invalid_result_event",
+                        "MissingResultField" if kind == "missing" else "NullResult",
+                        lineno,
+                        "result event has " + ("no result field" if kind == "missing"
+                                               else "explicit null result") +
+                        "; treated as invalid result (no content echoed)")
 
     call_map = {}
     dup_cid_indices = {}
+    calls_ids = []
     for i, rec in enumerate(calls):
         cid = rec.get("call_id")
+        calls_ids.append(cid)
         if isinstance(cid, str) and cid:
             if cid in call_map:
                 dup_cid_indices.setdefault(cid, [call_map[cid]]).append(i)
             else:
                 call_map[cid] = i
+
+    meta_call_ids = None
+    meta_problem = None
+    if isinstance(meta, dict):
+        msid = meta.get("session_id")
+        if isinstance(msid, str) and msid and msid != sid:
+            meta_problem = "session meta 的 session_id 与当前会话不一致"
+        mc = meta.get("call_ids")
+        if isinstance(mc, list) and all(isinstance(x, str) and x for x in mc):
+            meta_call_ids = mc
+        elif mc is not None and meta_problem is None:
+            meta_problem = "session meta 的 call_ids 无效"
+    calls_ids_ok = (bool(calls_ids)
+                    and all(isinstance(x, str) and x for x in calls_ids)
+                    and len(set(calls_ids)) == len(calls_ids))
+    index_integrity_ok = False
+    if meta_call_ids is not None:
+        if calls_ids_ok and meta_call_ids == calls_ids and len(meta_call_ids) == len(calls_ids):
+            index_integrity_ok = True
+        elif meta_problem is None:
+            meta_problem = "session meta.call_ids 与 calls 索引不一致"
+    elif meta_problem is None:
+        meta_problem = "session meta 缺少有效 call_ids，无法确认历史索引完整性"
+
     assignments = [None] * len(calls)
     forced_uncertain = {}
-    unassigned = []  # (entry, reason)
+    unassigned = []
+    invalid_by_call_id = {}
+    for ir in invalid_results:
+        cid = ir.get("call_id")
+        if isinstance(cid, str) and cid:
+            invalid_by_call_id.setdefault(cid, ir["reason"])
 
     def add_unassigned(entry, reason):
         unassigned.append((entry, reason))
@@ -2649,53 +2765,85 @@ def align_show_results(ev_path, sid, calls, ctx, diagnostics):
         idx = call_map.get(cid)
         if idx is None:
             for e in entries:
-                add_unassigned(e, f"calls 索引中未找到 call_id={cid} 的调用记录")
+                ok, reason = check_session(e, None)
+                if not ok:
+                    add_unassigned(e, reason)
+                    add_semantic_diag("session_mismatch", "SessionMismatch",
+                                      e["line"], reason)
+                else:
+                    add_unassigned(e, f"calls 索引中未找到 call_id={cid} 的调用记录")
             continue
-        if len(entries) == 1:
-            assignments[idx] = entries[0]
-        else:
+        good = []
+        for e in entries:
+            ok, reason = check_session(e, calls[idx])
+            if not ok:
+                add_unassigned(e, reason)
+                forced_uncertain[idx] = "关联不确定：" + reason
+                add_semantic_diag("session_mismatch", "SessionMismatch",
+                                  e["line"], reason)
+            else:
+                good.append(e)
+        if len(good) == 1 and assignments[idx] is None:
+            assignments[idx] = good[0]
+        elif len(good) > 1:
             forced_uncertain[idx] = f"call_id={cid} 对应多个 result 事件，无法确认归属"
-            for e in entries:
-                add_unassigned(e, f"call_id={cid} 对应多个 result 事件，无法确认归属")
+            for e in good:
+                add_unassigned(e, forced_uncertain[idx])
 
     legacy_entries = [e for e in results if not e["call_id"]]
     if legacy_entries:
         unseg_legacy = [e for e in unsegmented if not e["call_id"]]
-        can_segment = bool(segments) and len(segments) == len(calls) and not unseg_legacy
+        can_segment = (bool(segments) and len(segments) == len(calls)
+                       and not unseg_legacy and index_integrity_ok)
         if can_segment:
             for i, seg in enumerate(segments):
                 unmarked = [e for e in seg["results"] if not e["call_id"]]
                 if not unmarked:
                     continue
                 if len(seg["results"]) > 1 or len(unmarked) > 1:
+                    forced_uncertain[i] = "关联不确定：同一 init 事件段内存在多个 result 事件"
                     for e in unmarked:
-                        add_unassigned(e, "同一 init 事件段内存在多个 result 事件，无法确认归属")
+                        add_unassigned(e, forced_uncertain[i])
                     continue
                 e = unmarked[0]
                 if assignments[i] is not None:
                     add_unassigned(e, "该调用已由 call_id 匹配到其他 result，存在冲突")
                     continue
-                ok, msg = _validate_legacy_pair(calls[i], e, seg["init"], require_evidence=False)
+                ok, msg = _validate_legacy_pair(calls[i], e, seg["init"],
+                                                require_evidence=False, sid=sid)
                 if ok:
                     assignments[i] = e
                 else:
                     add_unassigned(e, f"历史结果校验失败：{msg}")
+                    forced_uncertain[i] = "关联不确定：历史结果校验失败：" + msg
         elif (len(calls) == 1 and len(results) == 1 and len(legacy_entries) == 1
               and not segments):
             e = legacy_entries[0]
-            ok, msg = _validate_legacy_pair(calls[0], e, init=None, require_evidence=True)
-            if ok:
-                assignments[0] = e
+            single_meta_ok = (meta is None) or index_integrity_ok
+            if not single_meta_ok:
+                reason = "无法可靠关联历史结果：" + (meta_problem or "session meta.call_ids 与 calls 索引不一致")
+                add_unassigned(e, reason)
+                forced_uncertain[0] = "关联不确定：" + reason
             else:
-                add_unassigned(e, f"历史结果关联不确定：{msg}")
+                ok, msg = _validate_legacy_pair(calls[0], e, init=None,
+                                                require_evidence=True, sid=sid)
+                if ok:
+                    assignments[0] = e
+                else:
+                    add_unassigned(e, f"历史结果关联不确定：{msg}")
+                    forced_uncertain[0] = "关联不确定：" + msg
         else:
             if len(calls) == 0:
                 reason = "无法确认结果所属调用：calls 索引中没有对应调用记录"
+            elif not index_integrity_ok and meta_problem and segments and len(segments) == len(calls):
+                reason = "无法可靠关联历史结果：" + meta_problem
             elif segments and len(segments) != len(calls):
                 reason = (f"无法可靠关联历史结果：事件 init 段数 {len(segments)} "
                           f"与调用记录数 {len(calls)} 不一致")
             elif unseg_legacy:
                 reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前"
+            elif not index_integrity_ok and meta_problem:
+                reason = "无法可靠关联历史结果：" + meta_problem
             else:
                 reason = "无法可靠关联历史结果：事件缺少 call_id 且没有可用的调用边界"
             for e in legacy_entries:
@@ -2721,6 +2869,7 @@ def align_show_results(ev_path, sid, calls, ctx, diagnostics):
                 "status": "matched",
                 "result": entry["text"],
                 "is_error": entry["is_error"],
+                "result_kind": entry.get("result_kind"),
                 "message": None,
                 "result_index": entry["index"],
             })
@@ -2733,18 +2882,24 @@ def align_show_results(ev_path, sid, calls, ctx, diagnostics):
             matching_unassigned = any(
                 e["call_id"] and cid and e["call_id"] == cid for e, _ in unassigned)
             legacy_unassigned = any(not e["call_id"] for e, _ in unassigned)
-            if matching_unassigned:
+            if isinstance(cid, str) and cid and cid in invalid_by_call_id:
+                status = "uncertain"
+                msg = "结果无效：" + invalid_by_call_id[cid]
+            elif matching_unassigned:
                 status = "uncertain"
                 msg = "关联不确定：该调用存在多个或无法确认归属的 result 事件"
             elif isinstance(cid, str) and cid and cid in seen_call_ids:
                 status = "missing"
-                msg = "结果缺失：该调用的事件流中没有 result 事件"
+                msg = "结果缺失：该调用的事件流中没有有效 result 事件"
             elif legacy_unassigned:
                 status = "uncertain"
                 if isinstance(cid, str) and cid:
                     msg = "关联不确定：事件中未找到该调用的 call_id，且存在无法归属的历史结果"
                 else:
                     msg = "关联不确定：调用记录缺少 call_id，且存在无法归属的历史结果"
+            elif invalid_results and any(not ir.get("call_id") for ir in invalid_results):
+                status = "uncertain"
+                msg = "结果无效：存在无法归属的无效 result 事件"
             else:
                 status = "missing"
                 msg = "结果缺失：未找到与该调用关联的 result 事件"
@@ -2753,6 +2908,7 @@ def align_show_results(ev_path, sid, calls, ctx, diagnostics):
             "status": status,
             "result": None,
             "is_error": None,
+            "result_kind": None,
             "message": msg,
             "result_index": None,
         })
@@ -2760,8 +2916,8 @@ def align_show_results(ev_path, sid, calls, ctx, diagnostics):
         "results": [e["text"] for e in results],
         "call_results": call_results,
         "unassigned_results": unassigned_out,
+        "invalid_results": invalid_results,
     }
-
 
 def all_known_sessions(diagnostics=None):
     sids = set()
@@ -2823,7 +2979,7 @@ def cmd_show(args, cfg):
         else:
             print("transcript: (none)")
         return 0
-    aligned = align_show_results(ev_path, sid, calls, None, diagnostics)
+    aligned = align_show_results(ev_path, sid, calls, meta, diagnostics)
     diags = _dedupe_diagnostics(diagnostics)
     if args.json:
         out = {
@@ -2836,6 +2992,8 @@ def cmd_show(args, cfg):
             "call_results": aligned["call_results"],
             "unassigned_results": aligned["unassigned_results"],
         }
+        if aligned.get("invalid_results"):
+            out["invalid_results"] = aligned["invalid_results"]
         if diags:
             out["diagnostics"] = diags
         emit_audit_diagnostics(diags)
@@ -2859,7 +3017,11 @@ def cmd_show(args, cfg):
         print(f"   task: {rec.get('task', '')}")
         cr = aligned["call_results"][i]
         if cr["status"] == "matched":
-            print("   result: " + truncate_text(cr["result"], 8000))
+            if cr.get("result_kind") in ("error_missing", "error_null") or (
+                    cr.get("is_error") is True and cr.get("result") == ""):
+                print("   result: （错误事件，未包含结果文本）")
+            else:
+                print("   result: " + truncate_text(cr["result"], 8000))
         elif cr["status"] == "missing":
             print("   result: （" + (cr.get("message") or "结果缺失：未找到关联 result 事件") + "）")
         else:
@@ -2870,6 +3032,11 @@ def cmd_show(args, cfg):
             label += f" call_id={ur['call_id']}"
         print(f"[无法确认归属的结果 {label}] {ur.get('reason', '')}")
         print("   result: " + truncate_text(ur.get("result", ""), 8000))
+    for ir in aligned.get("invalid_results", []):
+        label = f"第 {ir['line']} 行"
+        if ir.get("call_id"):
+            label += f" call_id={ir['call_id']}"
+        print(f"[无效 result 事件 {label}] {ir.get('reason', '')}")
     return 0
 
 
@@ -3093,6 +3260,7 @@ def run_doctor(args):
         add("config", "FAIL", e.message)
 
     binary = None
+    roots_ok = False
     if cfg_valid:
         try:
             binary = find_claude_binary(cfg)
@@ -3111,18 +3279,30 @@ def run_doctor(args):
             add("binary", "FAIL", str(e))
 
         roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
-        bad_roots = [r for r in roots if not os.path.isdir(r)]
+        bad_roots = []
+        good_roots = []
+        for r in roots:
+            if os.path.isdir(r):
+                good_roots.append(r)
+            elif os.path.exists(r):
+                bad_roots.append(f"{r} (not a directory)")
+            else:
+                bad_roots.append(f"{r} (missing)")
+        roots_ok = not bool(bad_roots)
         add("allowed_roots", "FAIL" if bad_roots else "PASS",
-            f"missing: {bad_roots}" if bad_roots else f"{len(roots)} root(s) ok")
+            f"invalid: {bad_roots}" if bad_roots else f"{len(good_roots)} root(s) ok")
 
-        try:
-            ensure_dirs()
-            harden_state_tree()
-            perms = check_state_permissions()
-            add("state_permissions", "FAIL" if perms else "PASS",
-                "; ".join(perms[:5]) if perms else f"{STATE_DIR} (700/600, owned)")
-        except Exception as e:
-            add("state_permissions", "FAIL", str(e))
+        if roots_ok:
+            try:
+                ensure_dirs()
+                harden_state_tree()
+                perms = check_state_permissions()
+                add("state_permissions", "FAIL" if perms else "PASS",
+                    "; ".join(perms[:5]) if perms else f"{STATE_DIR} (700/600, owned)")
+            except Exception as e:
+                add("state_permissions", "FAIL", str(e))
+        else:
+            add("state_permissions", "WARN", "skipped: invalid allowed_roots (no state changes)")
 
         add("readonly_default", "PASS" if cfg.get("allow_write") is False else "WARN",
             f"allow_write={cfg.get('allow_write')!r}")
@@ -3144,6 +3324,8 @@ def run_doctor(args):
     probe_info = None
     if not cfg_valid:
         add("probe", "WARN", "skipped: invalid config")
+    elif not roots_ok:
+        add("probe", "WARN", "skipped: invalid allowed_roots")
     elif args.no_probe:
         add("probe", "PASS" if binary else "WARN", "skipped (--no-probe)")
     elif binary:
