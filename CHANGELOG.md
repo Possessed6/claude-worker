@@ -1,5 +1,44 @@
 # Changelog
 
+## v1.2.6 — 2026-12-24
+- Stability fixes from v1.2.5 acceptance:
+  - Legacy task/result alignment now requires session meta `call_ids` to match the
+    calls index order exactly (index integrity), init-event boundaries to match the
+    call count, and each pair to pass `result_chars`/`is_error`/`ok`/cwd/session_id
+    validation; calls/events each missing a different call with equal remaining
+    count, cwd and result length now stays `uncertain` with unassigned results
+    preserved instead of being falsely `matched`.
+  - Events with matching `call_id` but contradictory `session_id` are rejected
+    (marked uncertain/unassigned and diagnosed); legacy init/result session_id
+    mismatches likewise never match.
+  - JSONL append boundary safety for `calls.jsonl` and events: under lock, a
+    complete final record without trailing newline or a truncated/invalid final
+    fragment is preserved, a newline separator is inserted, and the new record is
+    appended as an independent line. Boundary repairs/truncated tails surface via
+    stderr `audit warning`, `audit_ok=false`/`audit_error`, and calls `audit_warnings`.
+  - Unicode hardening: JSONL lines are strictly UTF-8 decoded per physical line;
+    invalid UTF-8 bytes and isolated surrogate escapes (`\ud800`/`\udc80`) are
+    rejected with safe diagnostics (path/line/exception, no corrupt content echoed),
+    other valid records remain readable, and stdout is strict valid UTF-8 JSON.
+    Live model output containing isolated surrogates is sanitized to U+FFFD with an
+    audit warning.
+  - Non-UTF-8 `config.toml` is classified as `INVALID_CONFIG`; `doctor` reports
+    config FAIL, probe `skipped: invalid config`, zero Claude CLI subprocesses and
+    zero state side effects.
+  - `result` events missing the `result` field or with explicit `null` (non-error)
+    are treated as invalid results (`invalid_results` + diagnostics) instead of
+    fabricating the string `"null"`; normal results and legal error events remain
+    matched, with an explicit placeholder for error events without text.
+  - `doctor` treats missing/non-directory `allowed_roots` as failed prerequisites:
+    `allowed_roots FAIL`, `state_permissions` skipped with no state changes,
+    `probe skipped: invalid allowed_roots` and no probe subprocess; missing config
+    file still uses defaults and preserves normal behavior.
+- Tests: 75 offline tests (new: legacy meta-integrity misalignment, newline/truncated
+  append for calls/events incl. combined, invalid UTF-8/surrogate isolation + live
+  surrogate output, result attribute missing/null/error semantics, session_id
+  contradiction, event ordering/duplicates, invalid UTF-8 config, invalid
+  allowed_roots doctor/state/missing-config behavior).
+
 ## v1.2.5 — 2026-12-24
 - Stability fixes from v1.2.4 acceptance:
   - Unicode JSONL audit compatibility: all audit readers (`calls.jsonl`, events,

@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.5**（2026-12-24 工程化升级 + 验收补丁 + Unicode 审计与 doctor 稳定性修复，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.6**（2026-12-24 工程化升级 + 验收补丁 + Unicode 审计、追加边界与 doctor 校验修复，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -90,10 +90,11 @@ claude-worker doctor --json
 - `--add-dir DIR`：让 Worker 额外读取另一个目录（推荐：`--cwd` 设为算例或项目目录，再用 `--add-dir` 补充关联源码目录，不要把 `--cwd` 设成过宽的祖先目录）。每个目录都用 realpath 校验：不存在/不是目录报 `INVALID_CWD`（exit 2，不启动子进程），不在 `allowed_roots` 内报 `CWD_NOT_ALLOWED`（exit 2，不启动子进程）；与 `cwd` 相同或重复的目录去重后忽略。敏感路径 `deny_paths`/`deny_name_globs` 仍然生效。`calls.jsonl`、`sessions/<sid>.json` 和返回 JSON 的 `add_dirs` 字段都会记录它；`resume` 不传 `--add-dir` 时从会话元数据恢复并重新校验，显式传入则以新值为准并更新记录。
 - `--clear-add-dirs`：`resume` 时清除继承的 `add_dirs`（不能与 `--add-dir` 同时使用）。
 - `--dry-run`：只做参数/目录/配置/权限/二进制等预检并输出计划（`dry_run: true`、`would_run`、`state`），不启动 Worker、不发起模型请求、不写审计记录、不创建状态目录。状态预检与正常执行共享规则：检查 `STATE_DIR` 与必要子目录（`events`/`transcripts`/`sessions`/`locks`/`slots`）以及固定审计文件（`calls.jsonl`、`calls.jsonl.1`）的结构、属主与类型；缺失目录允许（dry-run 不创建，正常执行创建并收紧为 700），仅权限过宽作为 warning 列入 `state.permission_problems` 并允许通过，普通文件占位/符号链接/非本人所有等结构性问题是致命 `AUDIT_ERROR`。
-- **JSONL 审计与 Unicode 兼容**：`calls.jsonl` 与 `events/<sid>.jsonl` 按物理行（LF/CRLF/CR）读取，不使用会拆分 U+2028、U+2029、U+0085 等 Unicode 行分隔符的 `splitlines()`；任务、caller、结果、路径中的 Unicode、中文、Emoji、反斜杠转义、换行/制表符完整保留，历史文件无需迁移或重写。
-- **`show` 的任务-结果关联**：新写入的事件带有 `_claude_worker_call_id` 关联字段；`show` 优先按该字段把调用记录与 `result` 事件对应。历史 events 缺少该字段时，仅在能通过 init 边界、`result_chars`、`is_error`、cwd 等证据验证时建立对应。结果缺失时明确显示“结果缺失”；记录损坏、截断、索引不完整或无法可靠关联时显示“关联不确定/无法确认归属”，不会在数量不一致时按数组下标错误配对。无法关联的合法结果会在 `show --text` 中单独展示并注明归属不确定；`show --json` 保留 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results` 原有字段，并增加 `call_results`、`unassigned_results` 及（有损坏时）`diagnostics`。
-- **损坏 JSONL 诊断**：损坏、截断或非对象记录会被跳过，其他合法记录继续可用；stderr 输出 `audit warning`，JSON 模式额外在 `diagnostics` 字段给出文件路径、物理行号和异常类型，不回显损坏行内容；`list`/`show` 的 stdout 仍保持单个合法 JSON。
-- **`doctor` 行为**：合法配置下不带 `--no-probe` 时包含一次最小真实模型探针；`--no-probe` 只执行离线检查，不发起模型请求。配置存在但解析/校验失败时：`config` 为 `FAIL`、`overall=FAIL`、退出码 1，`probe` 显示 `skipped: invalid config`，不执行任何 Claude CLI 子进程（含 `--version`/`--help`/探针），也不创建、修改或收紧状态目录；Python、Skill 格式/一致性、Codex 元数据等独立检查仍会执行。配置文件不存在时按内置默认配置继续（`config` 检查注明 `not found; using defaults`）。
+- **JSONL 审计与 Unicode 兼容**：`calls.jsonl` 与 `events/<sid>.jsonl` 按物理行（LF/CRLF/CR）读取，不使用会拆分 U+2028、U+2029、U+0085 等 Unicode 行分隔符的 `splitlines()`；每行严格按 UTF-8 解码，非法 UTF-8 字节和孤立代理码（如 `\ud800`、`\udc80`）会被判为损坏记录并给出诊断，不会被替换字符静默接受；任务、caller、结果、路径中的合法 Unicode、中文、Emoji、反斜杠转义、换行/制表符完整保留，历史文件无需迁移或重写。模型实时输出中的孤立代理码会被替换为 U+FFFD 并记录 `audit warning`，stdout 始终输出严格合法的 UTF-8 JSON。
+- **JSONL 追加边界安全**：`calls.jsonl` 与 events 在持锁追加前检查末尾换行；若已有文件末尾缺少换行，会先补一个换行分隔符再追加新记录，历史合法记录不丢失；若末尾是截断/非法残片，则保留残片原字节作为独立行并在其后再追加，新记录独立可读。任何边界修复或截断残片都会通过 stderr `audit warning`、返回 JSON 的 `audit_ok:false` / `audit_error` 及 `calls.jsonl` 的 `audit_warnings` 明确报告，不再静默返回 `audit_ok=true`。
+- **`show` 的任务-结果关联**：新写入的事件带有 `_claude_worker_call_id` 关联字段；`show` 优先按该字段把调用记录与 `result` 事件对应，并校验事件 `session_id` 与当前会话/调用记录一致，矛盾时拒绝关联并标为不确定。历史 events 缺少该字段时，必须同时满足：session meta 存在且 `call_ids` 与 calls 索引顺序完全一致（索引完整性）、init 事件边界数等于调用数、每条结果通过 `result_chars`/`is_error`/`ok`/cwd/session_id 校验，才会建立对应；否则标记“关联不确定”并保留全部未归属结果，禁止在双侧缺失不同调用但数量、长度、cwd 相同时猜测配对。结果缺失时明确显示“结果缺失”。`result` 事件缺少 `result` 属性或显式 `null`（非错误事件）会被视为无效结果（不伪造字符串 `"null"`），与正常字符串结果、合法错误事件（`is_error:true`，无文本时明确显示错误事件占位）区分处理，并在 `invalid_results` / `diagnostics` 中记录。`show --json` 保留 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results` 原有字段，并增加 `call_results`、`unassigned_results`、可选 `invalid_results` 及（有诊断时）`diagnostics`；`show --text` 单独展示未归属结果并注明归属不确定。
+- **损坏 JSONL 诊断**：损坏、截断、非法 UTF-8、孤立代理码或非对象记录会被单独跳过，其他合法记录继续可用；stderr 输出 `audit warning`，JSON 模式额外在 `diagnostics` 字段给出文件路径、物理行号和异常类型，不回显损坏行内容；`list`/`show` 的 stdout 仍保持单个合法 UTF-8 JSON。
+- **`doctor` 行为**：合法配置下不带 `--no-probe` 时包含一次最小真实模型探针；`--no-probe` 只执行离线检查，不发起模型请求。配置存在但解析/校验失败（包括非 UTF-8 配置文件）时：`config` 为 `FAIL`、`overall=FAIL`、退出码 1，`probe` 显示 `skipped: invalid config`，不执行任何 Claude CLI 子进程（含 `--version`/`--help`/探针），也不创建、修改或收紧状态目录；Python、Skill 格式/一致性、Codex 元数据等独立检查仍会执行。`allowed_roots` 中任一路径不存在或不是目录（普通文件/失效路径）时：`allowed_roots` 为 `FAIL`、`overall=FAIL`，`state_permissions` 跳过（无状态写入），`probe` 显示 `skipped: invalid allowed_roots`，不启动任何探针（离线 `--version`/`--help` 检查仍可执行）。配置文件不存在时按内置默认配置继续（`config` 检查注明 `not found; using defaults`，默认根 `~` 存在时正常执行探针）。
 - **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
 
 返回 JSON（成功与失败结构一致，缺失值为 `null`）：
@@ -124,13 +125,13 @@ claude-worker doctor --json
 
 ## 5. 配置字段及默认值
 
-`~/.config/claude-worker/config.toml`（严格校验：未知键、重复键、类型错误、非法范围都会报错并指出行号；布尔值必须是未加引号的 `true`/`false`，`allow_write = "false"` 会被拒绝而不是误开写入；数值字段必须是有限数值，`NaN`/`±Inf`/指数溢出（如 `1.0e999`）/过大的整数会被 `INVALID_CONFIG` 拒绝；`doctor --timeout` 等 CLI 数值参数也要求有限且满足范围，非法返回 `INVALID_ARGS`）。配置文件不存在时使用内置默认值；文件存在但无效时 `doctor` 报 `config FAIL` 并跳过模型探针与所有依赖配置的检查：
+`~/.config/claude-worker/config.toml`（严格校验：未知键、重复键、类型错误、非法范围都会报错并指出行号；非 UTF-8 配置文件归入 `INVALID_CONFIG`；布尔值必须是未加引号的 `true`/`false`，`allow_write = "false"` 会被拒绝而不是误开写入；数值字段必须是有限数值，`NaN`/`±Inf`/指数溢出（如 `1.0e999`）/过大的整数会被 `INVALID_CONFIG` 拒绝；`doctor --timeout` 等 CLI 数值参数也要求有限且满足范围，非法返回 `INVALID_ARGS`）。配置文件不存在时使用内置默认值；文件存在但无效时 `doctor` 报 `config FAIL` 并跳过模型探针与所有依赖配置的检查：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `max_concurrent` | `4` | 最大并发 Worker 数；`0` = 不限；有槽位竞争式排队（非严格 FIFO） |
 | `queue_timeout_s` | `300` | 等待并发槽位的超时 |
-| `allowed_roots` | `["~"]` | 允许作为 `--cwd` 的根目录（realpath 前缀校验） |
+| `allowed_roots` | `["~"]` | 允许作为 `--cwd` 的根目录（realpath 前缀校验；必须是已存在的目录，不存在或为普通文件时 `doctor` 报 `allowed_roots FAIL` 并跳过探针与状态修改） |
 | `total_timeout_s` | `900` | 单次调用总超时（monotonic clock） |
 | `stall_timeout_s` | `180` | 无“实质进展”事件的停滞超时（心跳不算进展） |
 | `allow_write` | `false` | 是否允许 `--write` 可写档（仅文件编辑工具，无 Bash） |
@@ -241,7 +242,9 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 ## 14. 常见问题排查
 
 - **`doctor` 报 config FAIL**：按提示的行号和原因修 `~/.config/claude-worker/config.toml`；注意布尔值不要加引号，数值字段不要写 `NaN`/`Inf` 或溢出的指数。配置无效时 doctor 会跳过模型探针（`probe: skipped: invalid config`）并且不会启动任何 Claude CLI 子进程或修改状态目录；修好配置后先跑 `doctor --no-probe` 再跑普通 `doctor`。
-- **`show`/`list` 报审计警告或结果不确定**：检查 stderr 的 `audit warning` 和 `--json` 的 `diagnostics`（文件、物理行号、异常类型）。出现“结果缺失”“关联不确定/无法确认归属”时不要盲目引用该结果，先确认 `calls.jsonl`/events 是否损坏或不完整；查询本身不会触发模型请求。
+- **`doctor` 报 allowed_roots FAIL**：`allowed_roots` 中每个路径都必须是已存在的目录（普通文件、失效路径、指向文件的符号链接均会失败）；此时 doctor 会跳过探针（`probe: skipped: invalid allowed_roots`）且不创建/修改状态目录；修复路径后重跑 `doctor --no-probe` 与普通 `doctor`。
+- **`show`/`list` 报审计警告或结果不确定**：检查 stderr 的 `audit warning` 和 `--json` 的 `diagnostics`（文件、物理行号、异常类型）。无效 UTF-8 或孤立代理码行会被跳过、不回显内容；出现“结果缺失”“结果无效”“关联不确定/无法确认归属”时不要盲目引用该结果，先确认 `calls.jsonl`/events/session meta 是否损坏或不完整；查询本身不会触发模型请求。`result` 事件缺少 `result` 字段或显式为 `null` 不会显示成字符串 `"null"`，会列入 `invalid_results` 并标注无效。
+- **审计文件末尾缺少换行**：wrapper 追加前会安全补换行或分隔截断残片，并通过 `audit_ok:false` / `audit_warnings` / stderr 报告；历史合法记录保留，新记录独立可读；截断残片会在查询时给出 `diagnostics`。
 - **`doctor --timeout` 非法**：`--timeout` 必须是有限正数（如 `0.5`、`10`、`180`）；`-1`、`0`、`nan`、`inf`、`1e999` 会在启动任何 Claude CLI 子进程之前返回 `INVALID_ARGS`（exit 2，`doctor --json` 输出可解析的错误 JSON；`--no-probe` 与非法 timeout 同时使用时仍会校验）。
 - **`claude binary not found`**：`which claude` 确认 PATH；或配置 `binary` 绝对路径；升级 Claude Code 后先跑 `claude-worker doctor`。
 - **认证 / 401 / 模型异常**：确认 Claude Code 自己能跑（`claude -p "ok" --output-format json`）；wrapper 复用 `~/.claude/settings.json` 的模型与凭据。
@@ -312,7 +315,7 @@ EOF
 python3 -m unittest tests.test_claude_worker -v
 ```
 
-离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 67 项）覆盖配置严格校验与数值溢出/非有限值、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符读取、任务-结果 call_id 关联与缺失/损坏/截断/历史兼容、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置跳过探针/状态无副作用等；不产生真实模型请求。
+离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 75 项）覆盖配置严格校验与非 UTF-8/数值溢出/非有限值、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符与严格 UTF-8/孤立代理码容错、缺失末尾换行与截断残片安全追加、任务-结果 call_id 关联与 session meta.call_ids 完整性校验、缺失/损坏/截断/错序/重复/历史兼容、result 属性缺失/null/错误事件语义、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置与非 UTF-8 配置跳过探针/非法 allowed_roots 跳过探针与状态修改/状态无副作用等；不产生真实模型请求。
 
 ## License
 

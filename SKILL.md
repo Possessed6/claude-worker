@@ -72,8 +72,8 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 /home/mhr23/.local/bin/claude-worker run --dry-run --cwd "<绝对路径>" --add-dir "<目录>" "<任务>"
 ```
 
-- `doctor`：合法配置下普通 `doctor` 默认包含一次最小真实模型探针（会发起真实模型请求）；`--no-probe` 仅做离线检查（Python、配置、二进制 `--version`/`--help`、目录、Skill/Codex 元数据、状态权限），不发起模型请求。配置存在但无效时 `doctor` 会报 `config FAIL` 并跳过模型探针（`probe: skipped: invalid config`），且不会启动任何 Claude CLI 子进程或修改状态目录；配置文件缺失时按默认配置继续（会注明 `not found; using defaults`）。CLI 参数非法（如 `--timeout -1`）返回 `INVALID_ARGS`。
-- `list` / `show` 查询不触发模型请求。审计 JSONL 支持任务、caller、结果中的 U+2028/U+2029/U+0085 等 Unicode 字符；`show` 优先按 call_id 关联任务与结果，结果缺失、记录损坏或无法可靠关联时会明确标注“结果缺失/关联不确定/无法确认归属”。遇到这些标记或 stderr 的 `audit warning` 时，主 Agent 必须如实说明，不能盲目引用归属不确定的结果作为证据。
+- `doctor`：合法配置下普通 `doctor` 默认包含一次最小真实模型探针（会发起真实模型请求）；`--no-probe` 仅做离线检查（Python、配置、二进制 `--version`/`--help`、目录、Skill/Codex 元数据、状态权限），不发起模型请求。配置存在但无效（含非 UTF-8 配置文件）时 `doctor` 会报 `config FAIL` 并跳过模型探针（`probe: skipped: invalid config`），且不会启动任何 Claude CLI 子进程或修改状态目录；`allowed_roots` 指向不存在路径或普通文件时 `allowed_roots FAIL`、跳过探针（`probe: skipped: invalid allowed_roots`）且不创建/修改状态目录；配置文件缺失时按默认配置继续（会注明 `not found; using defaults`）。CLI 参数非法（如 `--timeout -1`）返回 `INVALID_ARGS`。
+- `list` / `show` 查询不触发模型请求。审计 JSONL 按物理行严格 UTF-8 读取，支持任务、caller、结果中的 U+2028/U+2029/U+0085 等 Unicode 字符；非法 UTF-8 或孤立代理码记录会被跳过并给出诊断，不会破坏 JSON 输出或静默替换。`show` 优先按 call_id 关联任务与结果，历史事件需通过 session meta.call_ids 与事件边界验证；结果缺失、无效（`result` 字段缺失或显式 null 不再显示为字符串 `"null"`）、记录损坏、session_id 矛盾或无法可靠关联时会明确标注“结果缺失/结果无效/关联不确定/无法确认归属”。遇到这些标记或 stderr 的 `audit warning`（包括审计文件末尾缺少换行/截断残片修复）时，主 Agent 必须如实说明，不能盲目引用归属不确定的结果作为证据。
 
 实际支持的参数（完整列表见 `claude-worker run --help`）：
 
@@ -222,7 +222,7 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - 不得将 Worker 的未经验证推断当作已证实事实；保留 Worker 的不确定性声明与限制说明，不要把推断改写成确定结论。
 - 同一主题/算例的追问优先 `resume <session_id>` 复用上下文（省 token）；新主题/算例优先新建会话，避免历史上下文与新目录混用。`resume` 默认继承会话最初工作目录（`original_cwd`）、历史 `add_dirs` 与上下文。显式 `--cwd` 只对本次调用生效，不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会重新校验并持久化更新会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同时用）。临时 `--cwd` 若与历史 `add_dirs` 中的目录重合，本次实际传给 CLI 的 `add_dirs` 会临时去掉该目录（去重），但会话元数据里的持久化 `add_dirs` 保留，下次回到原 cwd 续聊会恢复它。
 - Worker 失败或部分完成时，主 Agent 必须如实说明；可用 `claude-worker show <session_id> --text` / `list --status failed` 查看已有记录，必要时拆小任务重试或在该会话上续聊。
-- 审计记录出现缺失、损坏或结果关联不确定时（`show` 显示“结果缺失/关联不确定/无法确认归属”，或 `list`/`show` stderr 出现 `audit warning`），主 Agent 不得引用归属不确定的结果作为证据，应向用户明确说明审计数据不完整或关联不确定，并按需用 `show --json` 的 `call_results` / `unassigned_results` / `diagnostics` 复核。
+- 审计记录出现缺失、损坏、结果无效或结果关联不确定时（`show` 显示“结果缺失/结果无效/关联不确定/无法确认归属”，或 `list`/`show`/`run` stderr 出现 `audit warning`），主 Agent 不得引用归属不确定或无效的结果作为证据，应向用户明确说明审计数据不完整或关联不确定，并按需用 `show --json` 的 `call_results` / `unassigned_results` / `invalid_results` / `diagnostics` 复核。
 - Worker 不能再派 Worker（只读工具集里没有 Bash / Agent 工具）；需要进一步并行时由主 Agent 拆分任务，并给每个 Worker 互不重叠的范围与目录。
 
 ## 并发策略
