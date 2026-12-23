@@ -4283,6 +4283,401 @@ class TestMonitor(Base):
         self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
 
 
+    def test_p0_1_bounded_end_drain_tail_pid_backlog_restart_and_multi_source(self):
+        # first 32-byte block ends exactly after End; a later block has FATAL
+        first = "p" * 16 + "\n" + "Time = 1.0\nEnd\n"
+        self.assertEqual(len(first.encode()), 32)
+        log = self.case / "end_first.log"
+        log.write_bytes(first.encode() + b"FOAM FATAL ERROR: later block after end\n")
+        mid = "m-p01-end-fatal"
+        self.start_mon(mid, log, "--max-read-bytes", "32", interval="0.05",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid)["status"] in ("failed", "finished"),
+                      timeout=6)
+        st = self.state_of(mid)
+        self.assertEqual(st["status"], "failed")
+        self.assertEqual(st["final_reason"], "fatal_after_end")
+        self.assertEqual(st["lines_read_total"], 4)
+        self.assertFalse(st["end_seen"])
+        self.assertIn("content_after_end", [g["kind"] for g in st["gaps"]])
+        self.assertIn("fatal_error", [a["kind"] for a in st["anomalies"]])
+        self.assertEqual(st["severity"], "critical")
+        r, rep = self.mon("report", mid, "--full", "--json")
+        self.assertEqual(rep["kind"], "final")
+        self.assertNotEqual(rep["severity"], "normal")
+
+        # trailing line without newline after End is flushed and checked
+        log2 = self.case / "tail_no_newline.log"
+        log2.write_bytes(b"Time = 1.0\nEnd\nFOAM FATAL ERROR: tail without newline")
+        mid2 = "m-p01-tail"
+        self.start_mon(mid2, log2, interval="0.05", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid2)["status"] in ("failed", "finished"),
+                      timeout=6)
+        st2 = self.state_of(mid2)
+        self.assertEqual(st2["status"], "failed")
+        self.assertEqual(st2["final_reason"], "fatal_after_end")
+        fatal2 = [a for a in st2["anomalies"] if a["kind"] == "fatal_error"][0]
+        self.assertTrue(fatal2.get("unterminated_tail"))
+        self.assertEqual(fatal2["first_line"], 3)
+        gapk2 = [g["kind"] for g in st2["gaps"]]
+        self.assertIn("unterminated_tail_processed", gapk2)
+        self.assertIn("content_after_end", gapk2)
+        self.assertEqual(st2["lines_read_total"], 3)
+
+        # PID exits while a small-chunk backlog containing FATAL remains
+        log3 = self.case / "pid_backlog.log"
+        lines = ["Time = %.1f\n" % (i / 10.0) for i in range(1, 13)]
+        lines.append("FOAM FATAL ERROR: backlog tail after pid exit\n")
+        log3.write_text("".join(lines), encoding="utf-8")
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.20)"])
+        mid3 = "m-p01-pid"
+        self.start_mon(mid3, log3, "--pid", str(p.pid), "--max-read-bytes", "16",
+                       interval="0.05", report_interval="20")
+        p.wait()
+        self.wait_for(lambda: self.state_of(mid3)["status"] in ("failed", "finished"),
+                      timeout=8)
+        st3 = self.state_of(mid3)
+        self.assertEqual(st3["status"], "failed")
+        self.assertEqual(st3["final_reason"], "abnormal_exit")
+        self.assertEqual(st3["lines_read_total"], len(lines))
+        self.assertIn("fatal_error", [a["kind"] for a in st3["anomalies"]])
+        self.assertEqual(st3["severity"], "critical")
+        self.assertFalse(st3["files"][str(log3.resolve())]["partial_b64"])
+
+        # old End followed by restart content: old End must not end the monitor
+        log4 = self.case / "end_restart.log"
+        log4.write_bytes(first.encode() + b"Starting time loop\nTime = 2.0\nEnd\n")
+        mid4 = "m-p01-restart"
+        self.start_mon(mid4, log4, "--max-read-bytes", "32", interval="0.05",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid4)["status"] == "finished", timeout=6)
+        st4 = self.state_of(mid4)
+        self.assertEqual(st4["final_reason"], "normal_end")
+        self.assertEqual(st4["lines_read_total"], 6)
+        self.assertIn("content_after_end", [g["kind"] for g in st4["gaps"]])
+        self.assertGreaterEqual(st4["end_invalidations"], 1)
+
+        # multiple sources: single source End must not terminate while another is active
+        la = self.case / "multi_a.log"
+        lb = self.case / "multi_b.log"
+        la.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                      encoding="utf-8")
+        lb.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                      encoding="utf-8")
+        mid5 = "m-p01-multi"
+        r, d = self.mon("start", "--id", mid5, "--cwd", str(self.case),
+                        "--log", str(la), "--log", str(lb),
+                        "--interval-s", "0.06", "--report-interval-s", "20",
+                        "--control-poll-s", "0.03", "--duration-s", "20")
+        self.assertEqual(r.returncode, 0, d)
+        self._monitor_cleanup.append((self.state, mid5))
+        self.wait_for(lambda: self.state_of(mid5)["severity"] == "normal"
+                      and self.state_of(mid5)["end_seen"] is False)
+        self.append_bytes(la, "End\n")
+        self.wait_for(lambda: any(s["source"] == str(la.resolve())
+                                  for s in self.state_of(mid5)["end_sources"]))
+        time.sleep(0.2)
+        st5 = self.state_of(mid5)
+        self.assertEqual(st5["status"], "running")
+        self.assertFalse(st5["end_seen"])
+        self.assertIn(str(lb.resolve()), st5["sources_not_ended"])
+        self.append_bytes(lb, "End\n")
+        self.wait_for(lambda: self.state_of(mid5)["status"] == "finished", timeout=6)
+        st6 = self.state_of(mid5)
+        self.assertEqual(st6["final_reason"], "normal_end")
+        self.assertTrue(st6["end_seen"])
+        self.assertEqual(sorted(s["source"] for s in st6["end_sources"]),
+                         sorted([str(la.resolve()), str(lb.resolve())]))
+        self.assertEqual(st6["status"], "finished")
+
+    def test_p0_6_authorization_revocation_live_recover_resume_update_and_denied_cwd(self):
+        log = self.case / "auth.log"
+        log.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                       encoding="utf-8")
+        other = self.home / "other_root"
+        other.mkdir()
+        base_cfg = (f'binary = "{FAKE}"\nmax_concurrent = 4\nqueue_timeout_s = 5\n'
+                    'total_timeout_s = 10\nstall_timeout_s = 5\n')
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        mid = "m-auth"
+        self.start_mon(mid, log, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid)["checks"] >= 1
+                      and self.state_of(mid)["lines_read_total"] == 2)
+        # tighten allowed_roots while daemon is running: revoked path must not be read
+        self.cfg_path.write_text(f'allowed_roots = ["{other}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is False
+                      and any(g["kind"] == "authorization_denied"
+                              for g in self.state_of(mid)["gaps"]), timeout=6)
+        lines_before = self.state_of(mid)["lines_read_total"]
+        self.append_bytes(log, "Time = 9.0\n")
+        time.sleep(0.35)
+        st = self.state_of(mid)
+        self.assertEqual(st["lines_read_total"], lines_before)
+        self.assertEqual(st["data_status"], "unauthorized")
+        self.assertEqual(st["severity"], "unknown")
+        r, rep = self.mon("report", mid, "--full", "--json")
+        self.assertFalse(rep["authorization"]["ok"])
+        self.assertTrue(any("outside allowed_roots" in str(e.get("error"))
+                            for e in rep["authorization"]["errors"]))
+        self.assertTrue(any("authorization_failed" in u for u in rep["unknowns"]))
+        # update is rejected by current authorization
+        r, upd = self.mon("update", mid, "--interval-s", "0.2", "--json")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(upd["error_code"], "CWD_NOT_ALLOWED")
+        self.assertTrue(self.state_of(mid)["daemon_pid"])
+        # restore authorization: resumes from saved offset and processes new data
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is True
+                      and any(g["kind"] == "authorization_restored"
+                              for g in self.state_of(mid)["gaps"]), timeout=6)
+        self.wait_for(lambda: self.state_of(mid)["lines_read_total"] > lines_before
+                      and self.state_of(mid)["physical_time"] == 9.0, timeout=6)
+        self.mon("stop", mid, "--wait", "5", "--json")
+
+        # recover/resume after interruption with revoked authorization must fail closed
+        log2 = self.case / "auth_recover.log"
+        log2.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        mid2 = "m-auth-recover"
+        self.start_mon(mid2, log2, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid2)["checks"] >= 1)
+        os.kill(self.state_of(mid2)["daemon_pid"], signal.SIGKILL)
+        time.sleep(0.12)
+        self.cfg_path.write_text(f'allowed_roots = ["{other}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        r, rec = self.mon("recover", mid2, "--json")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["error_code"], "CWD_NOT_ALLOWED")
+        self.assertTrue(any(x.get("action") == "recovery_denied"
+                            for x in rec["results"]))
+        time.sleep(0.15)
+        self.assertEqual(self.state_of(mid2)["lines_read_total"], 2)
+        ev = (self.state / "monitors" / mid2 / "events.jsonl").read_text()
+        self.assertIn("recovery_denied", ev)
+        r2, res2 = self.mon("resume", mid2, "--json")
+        self.assertEqual(r2.returncode, 2)
+        self.assertEqual(res2["error_code"], "CWD_NOT_ALLOWED")
+        self.assertIn("resume_denied",
+                      (self.state / "monitors" / mid2 / "events.jsonl").read_text())
+        self.assertEqual(self.state_of(mid2)["lines_read_total"], 2)
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
+                                 encoding="utf-8")
+        r3, rec3 = self.mon("recover", mid2, "--json")
+        self.assertEqual(r3.returncode, 0, rec3)
+        self.assertEqual(rec3["results"][0]["action"], "recovered")
+        self.wait_for(lambda: self.state_of(mid2)["status"] == "running")
+        self.mon("stop", mid2, "--wait", "5", "--json")
+
+        # denied cwd on start (path inside allowed_roots but in extra_deny_paths)
+        denied_cwd = self.root / "denied_cwd"
+        denied_cwd.mkdir()
+        log3 = self.root / "denied_cwd_log.txt"
+        log3.write_text("Time = 1.0\n", encoding="utf-8")
+        self.cfg_path.write_text(
+            f'allowed_roots = ["{self.root}"]\nextra_deny_paths = ["{denied_cwd}"]\n'
+            + base_cfg, encoding="utf-8")
+        r4, d4 = self.mon("start", "--id", "m-denied-cwd", "--cwd", str(denied_cwd),
+                          "--log", str(log3), "--interval-s", "0.1")
+        self.assertEqual(r4.returncode, 2)
+        self.assertEqual(d4["error_code"], "CWD_NOT_ALLOWED")
+        self.assertIn("denied", d4["error"])
+        self.assertFalse((self.state / "monitors" / "m-denied-cwd").exists())
+
+    def test_p1_2_pause_rotation_drains_old_tail_and_reports_unrecoverable_tail(self):
+        # old tail appended while paused, rotated multiple times preserving inode
+        log = self.case / "p12.log"
+        init_lines = ["Time = 1.0\n",
+                      "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"]
+        log.write_text("".join(init_lines), encoding="utf-8")
+        mid = "m-p12-oldtail"
+        self.start_mon(mid, log, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid)["lines_read_total"] == 2)
+        r, pz = self.mon("pause", mid, "--json")
+        self.assertEqual(r.returncode, 0, pz)
+        self.append_bytes(log, "FOAM FATAL ERROR: old tail while paused\n")
+        p1 = self.case / "p12.log.1"
+        p2 = self.case / "p12.log.2"
+        os.rename(log, p1)
+        os.rename(p1, p2)
+        log.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                       encoding="utf-8")
+        r, rs = self.mon("resume", mid, "--json")
+        self.assertEqual(r.returncode, 0, rs)
+        self.wait_for(lambda: self.state_of(mid)["files"][str(log.resolve())]["generation"] >= 1
+                      and any(a["kind"] == "fatal_error"
+                              for a in self.state_of(mid)["anomalies"]), timeout=8)
+        st = self.state_of(mid)
+        fatal = [a for a in st["anomalies"] if a["kind"] == "fatal_error"][0]
+        self.assertEqual(fatal["evidence_path"], str(p2.resolve()))
+        self.assertEqual(fatal["source"], str(log.resolve()))
+        self.assertEqual(fatal["generation"], 0)
+        self.assertEqual(fatal["first_line"], 3)
+        self.assertEqual(fatal["severity"], "critical")
+        gap_rot = [g for g in st["gaps"] if g["kind"] == "log_rotated"][0]
+        self.assertEqual(gap_rot["old_path"], str(p2.resolve()))
+        self.assertTrue(gap_rot["tail_recoverable"])
+        self.assertEqual(gap_rot["tail_bytes"], len("FOAM FATAL ERROR: old tail while paused\n"))
+        self.assertTrue(any(g["kind"] == "rotated_tail_drained" for g in st["gaps"]))
+        self.assertGreaterEqual(st["lines_read_total"], 5)
+        self.assertEqual(st["severity"], "critical")
+        self.mon("stop", mid, "--wait", "5", "--json")
+
+        # partial (no newline) old tail is flushed as unterminated line on rotation
+        log2 = self.case / "p12_partial.log"
+        log2.write_text("".join(init_lines), encoding="utf-8")
+        mid2 = "m-p12-partial"
+        self.start_mon(mid2, log2, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid2)["lines_read_total"] == 2)
+        self.mon("pause", mid2, "--json")
+        self.append_bytes(log2, "FOAM FATAL ERROR: partial old tail")
+        old2 = self.case / "p12_partial.log.1"
+        os.rename(log2, old2)
+        log2.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        self.mon("resume", mid2, "--json")
+        self.wait_for(lambda: any(a["kind"] == "fatal_error"
+                                  for a in self.state_of(mid2)["anomalies"]), timeout=8)
+        st2 = self.state_of(mid2)
+        fatal2 = [a for a in st2["anomalies"] if a["kind"] == "fatal_error"][0]
+        self.assertTrue(fatal2.get("unterminated_tail"))
+        self.assertEqual(fatal2["evidence_path"], str(old2.resolve()))
+        self.assertIn("partial_line_at_rotation", [g["kind"] for g in st2["gaps"]])
+        self.assertEqual(st2["severity"], "critical")
+        self.mon("stop", mid2, "--wait", "5", "--json")
+
+        # old file disappears entirely (moved outside source dir): explicit gap,
+        # degraded credibility and unknown severity, not normal
+        log3 = self.case / "p12_lost.log"
+        log3.write_text("".join(init_lines), encoding="utf-8")
+        mid3 = "m-p12-lost"
+        self.start_mon(mid3, log3, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid3)["lines_read_total"] == 2)
+        self.mon("pause", mid3, "--json")
+        self.append_bytes(log3, "FOAM FATAL ERROR: tail moved away\n")
+        lost_dest = self.outside / "p12_lost_old.bin"
+        os.rename(log3, lost_dest)
+        log3.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        self.mon("resume", mid3, "--json")
+        self.wait_for(lambda: any(g["kind"] == "rotated_tail_unavailable"
+                                  for g in self.state_of(mid3)["gaps"]), timeout=8)
+        st3 = self.state_of(mid3)
+        gap = [g for g in st3["gaps"] if g["kind"] == "rotated_tail_unavailable"][-1]
+        self.assertFalse(gap["tail_recoverable"])
+        self.assertEqual(gap["credibility"], "tail_unavailable_unknown_bytes")
+        self.assertEqual(st3["severity"], "unknown")
+        self.assertEqual(st3["coverage_credibility"], "incomplete")
+        r, rep = self.mon("report", mid3, "--full", "--json")
+        self.assertEqual(rep["severity"], "unknown")
+        self.assertEqual(rep["coverage"]["credibility"], "incomplete")
+        self.assertTrue(any("unrecovered_log_gaps" in u for u in rep["unknowns"]))
+        self.assertTrue(any("不提供" in x or "无法保证" in x
+                            for x in rep["limitations"] if "数据" in x or "保证" in x))
+        self.mon("stop", mid3, "--wait", "5", "--json")
+
+    def test_p1_3_per_source_generation_isolation_and_single_end_not_final(self):
+        rules = self.case / "p13_rules.json"
+        rules.write_text(json.dumps({"version": "p13", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -0.01, "max": 0.01, "severity": "abnormal"}]}),
+            encoding="utf-8")
+        la = self.case / "p13_a.log"
+        lb = self.case / "p13_b.log"
+        header = "Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+        la.write_text(header + "energy = 0.001\n", encoding="utf-8")
+        lb.write_text(header + "energy = 0.002\n", encoding="utf-8")
+        mid = "m-p13"
+        r, d = self.mon("start", "--id", mid, "--cwd", str(self.case),
+                        "--log", str(la), "--log", str(lb), "--rules", str(rules),
+                        "--interval-s", "0.06", "--report-interval-s", "20",
+                        "--control-poll-s", "0.03", "--duration-s", "30")
+        self.assertEqual(r.returncode, 0, d)
+        self._monitor_cleanup.append((self.state, mid))
+        self.wait_for(lambda: self.state_of(mid)["severity"] == "normal"
+                      and self.state_of(mid)["rules"].get("status") == "ok")
+        src_a, src_b = str(la.resolve()), str(lb.resolve())
+        # both sources advance 1 -> 2; no cross-source false rollback
+        self.append_bytes(la, "Time = 2.0\nenergy = 0.8\n")
+        self.append_bytes(lb, "Time = 2.0\nenergy = 0.002\n")
+        self.wait_for(lambda: self.state_of(mid)["source_states"][src_a]["physical_time"] == 2.0
+                      and self.state_of(mid)["source_states"][src_b]["physical_time"] == 2.0)
+        st = self.state_of(mid)
+        self.assertEqual(st["time_rollbacks"], 0)
+        self.assertFalse(any(a["kind"] == "time_rollback" for a in st["anomalies"]))
+        viol = [a for a in st["anomalies"] if a["kind"] == "rule_violation"]
+        self.assertEqual(len(viol), 1)
+        self.assertEqual(viol[0]["source"], src_a)
+        self.assertEqual(viol[0]["last_value"], 0.8)
+        self.assertEqual(st["metrics_by_source"][src_a]["metrics"]["energy"]["last"], 0.8)
+        self.assertEqual(st["metrics_by_source"][src_b]["metrics"]["energy"]["last"], 0.002)
+        # rotate source A to new generation lacking energy; old value must not fill it
+        old_a = self.case / "p13_a.log.1"
+        os.rename(la, old_a)
+        la.write_text("Time = 0.1\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                      encoding="utf-8")
+        self.wait_for(lambda: self.state_of(mid)["files"][src_a]["generation"] >= 1
+                      and self.state_of(mid)["files"][src_a]["line"] >= 2, timeout=6)
+        st2 = self.state_of(mid)
+        self.assertEqual(st2["time_rollbacks"], 0)
+        self.assertNotIn("energy", st2["metrics_by_source"][src_a]["metrics"])
+        self.assertIn(src_a + "#g0", st2["historical_metrics"])
+        self.assertEqual(st2["metrics_by_source"][src_b]["metrics"]["energy"]["last"], 0.002)
+        self.assertIn("energy", [m["rule"] for m in
+                                st2["rules_observation"]["missing_observations"]])
+        self.assertNotEqual(st2["severity"], "normal")
+        # old-generation anomaly remains historical/open, not recovered by new gen
+        old_anom = [a for a in st2["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertFalse(old_anom["recovered"])
+        self.assertEqual(old_anom["generation"], 0)
+        # append fresh energy in new gen A: current observation restored, old anomaly
+        # still not recovered, and old 0.8 is not used as new gen value
+        self.append_bytes(la, "energy = 0.001\n")
+        self.wait_for(lambda: "energy" in self.state_of(mid)["metrics_by_source"][src_a]["metrics"]
+                      and not self.state_of(mid)["rules_observation"]["missing_observations"],
+                      timeout=6)
+        st3 = self.state_of(mid)
+        self.assertEqual(st3["metrics_by_source"][src_a]["metrics"]["energy"]["last"], 0.001)
+        self.assertEqual(st3["metrics_by_source"][src_a]["metrics"]["energy"]["generation"], 1)
+        old_anom2 = [a for a in st3["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertFalse(old_anom2["recovered"])
+        self.assertEqual(len([a for a in st3["anomalies"]
+                              if a["kind"] == "rule_violation"]), 1)
+        self.mon("stop", mid, "--wait", "5", "--json")
+
+        # two simple sources: single source End is not enough; both End -> final normal
+        lx = self.case / "end_x.log"
+        ly = self.case / "end_y.log"
+        lx.write_text(header, encoding="utf-8")
+        ly.write_text(header, encoding="utf-8")
+        mid2 = "m-p13-end"
+        r, d = self.mon("start", "--id", mid2, "--cwd", str(self.case),
+                        "--log", str(lx), "--log", str(ly),
+                        "--interval-s", "0.06", "--report-interval-s", "20",
+                        "--control-poll-s", "0.03", "--duration-s", "20")
+        self.assertEqual(r.returncode, 0, d)
+        self._monitor_cleanup.append((self.state, mid2))
+        self.wait_for(lambda: self.state_of(mid2)["severity"] == "normal")
+        self.append_bytes(lx, "End\n")
+        self.wait_for(lambda: any(s["source"] == str(lx.resolve())
+                                  for s in self.state_of(mid2)["end_sources"]))
+        time.sleep(0.2)
+        stx = self.state_of(mid2)
+        self.assertEqual(stx["status"], "running")
+        self.assertFalse(stx["end_seen"])
+        self.assertIn(str(ly.resolve()), stx["sources_not_ended"])
+        self.append_bytes(ly, "End\n")
+        self.wait_for(lambda: self.state_of(mid2)["status"] == "finished", timeout=6)
+        st4 = self.state_of(mid2)
+        self.assertEqual(st4["final_reason"], "normal_end")
+        self.assertTrue(st4["end_seen"])
+        self.assertEqual(st4["severity"], "normal")
+        self.assertEqual(sorted(s["source"] for s in st4["end_sources"]),
+                         sorted([str(lx.resolve()), str(ly.resolve())]))
+
     def test_p0_2_inplace_rewrite_equal_and_longer_detected(self):
         for mode in ("longer", "equal"):
             with self.subTest(mode=mode):
