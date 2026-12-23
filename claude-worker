@@ -7148,11 +7148,16 @@ def cmd_monitor_report(args, cfg):
                     + (" (wait timed out)" if timed_out else ""))
         _monitor_output(args, obj, text)
         return 0
-    report = _monitor_latest_report(root, state)
+    if state.get("status") in ("finished", "stopped", "failed"):
+        report = _monitor_latest_report(root, state)
+    else:
+        report = None
     if report is None:
-        report = _monitor_build_report(state, kind="snapshot", full=True,
-                                       live_status=effective)
-        report["report_seq"] = int(state.get("report_seq") or 0)
+        report = _monitor_build_report(
+            state, kind=("snapshot" if state.get("status") in
+                         ("finished", "stopped", "failed") else "manual"),
+            full=True, live_status=effective,
+            report_seq=max(1, int(state.get("report_seq") or 0)))
     if full:
         out = report
     else:
@@ -7411,10 +7416,11 @@ def cmd_monitor_stop(args, cfg):
         lock_fd = None
         try:
             lock_fd = os.open(str(_monitor_lock_path(root)), os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            state = _monitor_load_state(root)
-            if _monitor_daemon_alive(root):
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
                 raise WorkerError("MONITOR_BUSY", f"monitor {mid} became active; retry stop")
+            state = _monitor_load_state(root)
             _monitor_finalize(cfg, root, state, "stopped_while_daemon_not_running",
                               "stopped")
         finally:

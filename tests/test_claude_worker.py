@@ -3259,6 +3259,599 @@ class TestReliabilityV128(Base):
             self.assertFalse(evp.exists())
 
 
+class TestMonitor(Base):
+    def setUp(self):
+        super().setUp()
+        self.case = self.root / "case"
+        self.case.mkdir()
+        self._monitor_cleanup = []
+        self.addCleanup(self._cleanup_monitors)
+
+    def _cleanup_monitors(self):
+        for state_dir, mid in self._monitor_cleanup:
+            stp = Path(state_dir) / "monitors" / mid / "state.json"
+            try:
+                st = json.loads(stp.read_text(encoding="utf-8"))
+                pid = st.get("daemon_pid")
+            except Exception:
+                pid = None
+            if pid:
+                try:
+                    cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+                    if "__daemon" in cmd and mid in cmd:
+                        os.kill(int(pid), signal.SIGKILL)
+                except Exception:
+                    pass
+            # also remove any daemon started from state even if pid changed
+        time.sleep(0.03)
+
+    def mon(self, *args, timeout=25):
+        r = self.run_cw(["monitor"] + list(args) + ["--json"], timeout=timeout)
+        try:
+            d = json.loads(r.stdout)
+        except Exception:
+            self.fail(f"monitor stdout not JSON: rc={r.returncode} out={r.stdout[:800]!r} err={r.stderr[:800]!r}")
+        return r, d
+
+    def start_mon(self, mid, log, *extra, interval="0.08", report_interval="20",
+                  control="0.03", duration="30"):
+        args = ["start", "--id", mid, "--cwd", str(self.case), "--log", str(log),
+                "--interval-s", interval, "--report-interval-s", report_interval,
+                "--control-poll-s", control, "--duration-s", duration]
+        args += list(extra)
+        r, d = self.mon(*args)
+        self.assertEqual(r.returncode, 0, f"{d}\n{d.get('error')}")
+        self._monitor_cleanup.append((self.state, mid))
+        return d
+
+    def state_of(self, mid):
+        p = self.state / "monitors" / mid / "state.json"
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def wait_for(self, pred, timeout=6.0, msg="condition"):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            try:
+                last = pred()
+                if last:
+                    return last
+            except Exception as e:
+                last = e
+            time.sleep(0.04)
+        self.fail(f"timeout waiting for {msg}; last={last!r}")
+
+    def append_bytes(self, path, data):
+        with open(path, "ab") as fh:
+            fh.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+    def test_incremental_lifecycle_reports_ask_pause_update_stop(self):
+        log = self.case / "run.log"
+        log.write_text("Starting time loop\nTime = 1.0\n"
+                       "Solving for p, Initial residual = 0.5, Final residual = 1e-4, No Iterations = 2\n",
+                       encoding="utf-8")
+        n0 = log.stat().st_size
+        d = self.start_mon("m-life", log)
+        self.assertEqual(d["monitor_id"], "m-life")
+        self.assertTrue(d["alive"])
+        self.assertIn(d["status"], ("running", "finished"))
+        self.wait_for(lambda: self.state_of("m-life")["checks"] >= 1)
+        st = self.state_of("m-life")
+        self.assertEqual(st["lines_read_total"], 3)
+        self.assertEqual(st["files"][str(log.resolve())]["offset"], n0)
+        self.assertEqual(st["files"][str(log.resolve())]["last_read_range"][0], 0)
+        self.assertEqual(st["files"][str(log.resolve())]["last_read_range"][1], n0)
+        # initial report exists and no model requests were made
+        r, rep = self.mon("report", "m-life", "--json")
+        self.assertEqual(r.returncode, 0, rep)
+        self.assertGreaterEqual(rep["report_seq"], 1)
+        self.assertIn(rep["severity"], ("normal", "unknown"))
+        self.assertEqual(rep["simulation"]["physical_time"], 1.0)
+        self.assertFalse(rep["intervention_performed"])
+        self.assertFalse(self.fake_log.exists() and self.fake_entries())
+        # incremental append must not reread from offset 0
+        self.append_bytes(log, "Time = 2.0\n"
+                              "Solving for p, Initial residual = 0.2, Final residual = 1e-6, No Iterations = 1\n")
+        n1 = log.stat().st_size
+        self.wait_for(lambda: self.state_of("m-life")["physical_time"] == 2.0
+                      and self.state_of("m-life")["lines_read_total"] == 5)
+        st2 = self.state_of("m-life")
+        ranges = st2["files"][str(log.resolve())]["read_ranges"]
+        self.assertGreaterEqual(len(ranges), 2)
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[1][0], n0)
+        self.assertEqual(st2["files"][str(log.resolve())]["offset"], n1)
+        r, full = self.mon("report", "m-life", "--full", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("residual.p.initial", full["metrics"])
+        self.assertEqual(full["metrics"]["residual.p.initial"]["max"], 0.5)
+        self.assertEqual(full["metrics"]["residual.p.initial"]["min"], 0.2)
+        self.assertEqual(full["metrics"]["residual.p.initial"]["trend"], "decreasing")
+        # outbox cursor read and active anomaly reception with long-poll
+        r, out = self.mon("report", "m-life", "--since-seq", "0", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertGreaterEqual(len(out["entries"]), 1)
+        cur = out["latest_seq"]
+        self.append_bytes(log, "FOAM FATAL ERROR: simulated anomaly\n")
+        t0 = time.time()
+        r, waitout = self.mon("report", "m-life", "--since-seq", str(cur),
+                              "--wait", "3", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertLess(time.time() - t0, 2.8)
+        self.assertTrue(waitout["entries"], "daemon did not actively produce report/outbox entry")
+        self.assertTrue(any(e.get("severity") == "critical" for e in waitout["entries"]))
+        self.assertEqual(waitout["entries"][0]["type"], "anomaly_report")
+        # ask while running, then keep monitoring
+        r, ans = self.mon("ask", "m-life", "latest status", "--wait", "2", "--json")
+        self.assertEqual(r.returncode, 0, ans)
+        self.assertTrue(ans["reply_text"])
+        self.assertIn("critical", ans["reply_text"])
+        self.assertEqual(ans["model_result"], None)  # model analysis disabled by default
+        checks_before = self.state_of("m-life")["checks"]
+        self.append_bytes(log, "Time = 3.0\n")
+        self.wait_for(lambda: self.state_of("m-life")["physical_time"] == 3.0
+                      and self.state_of("m-life")["checks"] > checks_before)
+        # pause stops reading while daemon stays alive; ask still replies; resume catches up
+        r, pz = self.mon("pause", "m-life", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(pz["status"], "paused")
+        self.assertTrue(pz["paused"])
+        lines_paused = self.state_of("m-life")["lines_read_total"]
+        self.append_bytes(log, "Time = 4.0\n")
+        time.sleep(0.25)
+        stp = self.state_of("m-life")
+        self.assertEqual(stp["physical_time"], 3.0)
+        self.assertEqual(stp["lines_read_total"], lines_paused)
+        r, pa = self.mon("ask", "m-life", "status while paused", "--wait", "2", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("paused=True", pa["reply_text"])
+        r, rs = self.mon("resume", "m-life", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(rs["status"], "running")
+        self.wait_for(lambda: self.state_of("m-life")["physical_time"] == 4.0)
+        r, fullp = self.mon("report", "m-life", "--full", "--json")
+        gapkinds = [g["kind"] for g in fullp["coverage"]["gaps"]]
+        self.assertIn("paused", gapkinds)
+        self.assertIn("resumed", gapkinds)
+        # update interval and add a second log; daemon applies update live
+        log2 = self.case / "run2.log"
+        log2.write_text("Time = 10.0\n", encoding="utf-8")
+        r, up = self.mon("update", "m-life", "--report-interval-s", "0.5",
+                         "--add-log", str(log2), "--json")
+        self.assertEqual(r.returncode, 0, up)
+        self.assertIn("report_interval_s", up["changed"])
+        self.assertIn("logs", up["changed"])
+        self.wait_for(lambda: str(log2.resolve()) in self.state_of("m-life")["files"]
+                      and self.state_of("m-life")["files"][str(log2.resolve())]["lines_read"] >= 1)
+        self.append_bytes(log2, "Time = 11.0\n")
+        self.wait_for(lambda: self.state_of("m-life")["files"][str(log2.resolve())]["line"] >= 2)
+        # stop: graceful final report, no simulation signal, no model requests
+        r, stopd = self.mon("stop", "m-life", "--wait", "5", "--json")
+        self.assertEqual(r.returncode, 0, stopd)
+        self.assertEqual(stopd["status"], "stopped")
+        self.assertEqual(stopd["final_reason"], "stop_requested")
+        r, fin = self.mon("report", "m-life", "--full", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(fin["kind"], "final")
+        self.assertFalse(fin["intervention_performed"])
+        self.assertFalse(self.fake_log.exists() and self.fake_entries())
+        r, ls = self.mon("list", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(ls["count"], 1)
+        self.assertEqual(ls["monitors"][0]["status"], "stopped")
+
+    def test_scientific_quality_presets_evidence_and_layer_detail(self):
+        rules = self.case / "rules.json"
+        rules.write_text(json.dumps({
+            "metrics": [
+                {"name": "energy_imbalance", "pattern": r"energy imbalance\s*=\s*(?P<value>\S+)",
+                 "unit": "1", "min": -0.001, "max": 0.001, "severity": "abnormal"},
+                {"name": "wall_heat_flux", "pattern": r"wall heat flux\s*=\s*(?P<value>\S+)",
+                 "unit": "W/m^2", "min": -1e9, "max": -1, "severity": "abnormal"},
+                {"name": "interface_temp", "pattern": r"interface T\s*=\s*(?P<value>\S+)",
+                 "unit": "K"},
+                {"name": "coupling_error", "pattern": r"coupling error\s*=\s*(?P<value>\S+)",
+                 "unit": "1", "max": 0.001, "severity": "abnormal"},
+                {"name": "locality_temp_max", "pattern": r"^max\(T\)\s*=\s*(?P<value>\S+)",
+                 "unit": "K", "max": 400, "severity": "abnormal"},
+            ],
+            "phases": [{"name": "coupled_loop", "pattern": r"coupling phase started"}],
+        }), encoding="utf-8")
+        log = self.case / "quality.log"
+        base_lines = [
+            "Starting time loop",
+            "Time = 1.0",
+            "Solving for p, Initial residual = 0.5, Final residual = 1e-4, No Iterations = 2",
+            "energy imbalance = 0.0",
+            "wall heat flux = -100",
+            "interface T = 330",
+            "coupling error = 1e-4",
+            "min/max(T) = 300 350",
+            "max(T) = 350",
+        ]
+        log.write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+        self.start_mon("m-sci", log, "--rules", str(rules))
+        self.wait_for(lambda: self.state_of("m-sci")["checks"] >= 1)
+        st = self.state_of("m-sci")
+        self.assertEqual(st["severity"], "normal")
+        self.assertEqual(st["data_status"], "ok")
+        # append a compound scenario with preset truth:
+        # - residuals keep decreasing, but energy conservation violates
+        # - wall heat flux sign is wrong relative to the explicit rule
+        # - intermediate NaN on interface temperature later recovers
+        # - one coupling round violates its rule then recovers
+        # - a local max(T) excursion beyond the explicit rule, later recovers
+        # - an uncommon warning line and a bounding line
+        extra = [
+            "coupling phase started",
+            "Time = 2.0",
+            "Solving for p, Initial residual = 0.1, Final residual = 1e-6, No Iterations = 1",
+            "energy imbalance = 0.05",
+            "wall heat flux = 25",
+            "interface T = nan",
+            "coupling error = 0.01",
+            "max(T) = 460",
+            "FOAM Warning: unusual pressure oscillation detected on patch wall",
+            "Time = 2.1",
+            "interface T = 332",
+            "energy imbalance = 0.0001",
+            "coupling error = 5e-4",
+            "max(T) = 310",
+        ]
+        offset_before = log.stat().st_size
+        self.append_bytes(log, "\n".join(extra) + "\n")
+        total_lines = len(base_lines) + len(extra)
+        self.wait_for(lambda: self.state_of("m-sci")["lines_read_total"] == total_lines
+                      and self.state_of("m-sci")["checks"] >= 2, timeout=8)
+        r, full = self.mon("report", "m-sci", "--full", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(full["severity"], "critical")  # historical NaN stays visible
+        self.assertEqual(full["simulation"]["status"], "running")
+        self.assertEqual(full["simulation"]["phase"], "coupled_loop")
+        self.assertEqual(full["simulation"]["physical_time"], 2.1)
+        anoms = full["anomalies"]
+        by_kind = {}
+        for a in anoms:
+            by_kind.setdefault(a["kind"], []).append(a)
+        # residuals decreased but were not used to call the simulation healthy
+        res = full["numerical_stability"]["residual_observations"]["residual.p.initial"]
+        self.assertEqual(res["last"], 0.1)
+        self.assertEqual(res["min"], 0.1)
+        self.assertEqual(res["max"], 0.5)
+        self.assertIn("residual decreases alone do not establish", full["numerical_stability"]["caveat"])
+        # energy conservation rule: first violation recovered, evidence line/value/unit
+        energy = [a for a in anoms if a.get("metric") == "energy_imbalance"][0]
+        self.assertEqual(energy["kind"], "rule_violation")
+        self.assertTrue(energy["recovered"])
+        self.assertEqual(energy["first_line"], 13)
+        self.assertEqual(energy["last_value"], 0.05)
+        self.assertEqual(energy["unit"], "1")
+        self.assertAlmostEqual(energy["recovered_value"], 0.0001)
+        # wall heat flux sign error (rule max=-1) remains open
+        flux = [a for a in anoms if a.get("metric") == "wall_heat_flux"][0]
+        self.assertFalse(flux["recovered"])
+        self.assertEqual(flux["last_value"], 25.0)
+        self.assertEqual(flux["unit"], "W/m^2")
+        self.assertEqual(flux["first_line"], 14)
+        self.assertIn("wall heat flux = 25", flux["snippet"])
+        # intermediate NaN retained as recovered historical critical anomaly
+        nf = [a for a in anoms if a["kind"] == "non_finite"][0]
+        self.assertEqual(nf["metric"], "interface_temp")
+        self.assertEqual(nf["severity"], "critical")
+        self.assertTrue(nf["recovered"])
+        self.assertEqual(nf["first_line"], 15)
+        self.assertAlmostEqual(nf["recovered_value"], 332.0)
+        # coupling round anomaly recovered
+        ce = [a for a in anoms if a.get("metric") == "coupling_error"][0]
+        self.assertTrue(ce["recovered"])
+        self.assertEqual(ce["first_line"], 16)
+        # local extremum beyond rule recovered, and min/max metrics kept extremes
+        lm = [a for a in anoms if a.get("metric") == "locality_temp_max"][0]
+        self.assertTrue(lm["recovered"])
+        self.assertEqual(lm["last_value"], 460.0)
+        self.assertEqual(full["metrics"]["max_T"]["max"], 460.0)
+        self.assertEqual(full["metrics"]["max_T"]["last"], 310.0)
+        self.assertEqual(full["metrics"]["max_T"]["min"], 310.0)
+        # uncommon warning recorded (and not hidden)
+        self.assertTrue(any(a["kind"] in ("warning", "bounding_clipping") for a in anoms))
+        # preset truth: six distinct anomalies, all retained; no anomaly lost
+        self.assertGreaterEqual(len(anoms), 6)
+        # evidence line/offset index must point at the exact physical line
+        raw = log.read_bytes()
+        ev = [e for e in full["evidence_index"] if e["kind"] == "rule_violation"
+              and e["metric"] == "wall_heat_flux"][0]
+        self.assertEqual(ev["source"], str(log.resolve()))
+        self.assertEqual(ev["line"], 14)
+        self.assertTrue(raw[ev["offset"]:].startswith(b"wall heat flux = 25"))
+        # intermediate/full report layering
+        r, brief = self.mon("report", "m-sci", "--json")
+        self.assertNotIn("anomalies_full", brief)
+        self.assertEqual(len(brief["anomalies"]), len(anoms))
+        self.assertTrue(all(a["status"] in ("open", "recovered") for a in brief["anomalies"]))
+        self.assertIn("anomalies_full", full)
+        self.assertFalse(full["intervention_performed"])
+        self.assertTrue(full["limitations"])
+        # ask matched evidence by metric name
+        r, ans = self.mon("ask", "m-sci", "what happened to wall_heat_flux energy_imbalance",
+                          "--wait", "2", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(any(a["metric"] == "wall_heat_flux" for a in ans["matched_anomalies"]))
+        self.assertTrue(ans["evidence_index"])
+        self.assertIn("line", ans["evidence_index"][0])
+        r, ans2 = self.mon("ask", "m-sci", "never_observed_quantity", "--wait", "2", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("没有匹配到直接异常证据", ans2["reply_text"])
+        r, stopd = self.mon("stop", "m-sci", "--wait", "5", "--json")
+        self.assertEqual(r.returncode, 0, stopd)
+        # missing configured key metric -> unknown, listed as unavailable (never fabricated)
+        log2 = self.case / "missing_metric.log"
+        log2.write_text("Time = 1.0\nSolving for p, Initial residual = 0.1, Final residual = 1e-3, No Iterations = 1\n",
+                        encoding="utf-8")
+        rules2 = self.case / "rules2.json"
+        rules2.write_text(json.dumps({"metrics": [
+            {"name": "never_seen_metric", "pattern": r"never_seen\s*=\s*(?P<value>\S+)",
+             "unit": "K", "min": 0}]}), encoding="utf-8")
+        self.start_mon("m-missing-metric", log2, "--rules", str(rules2))
+        self.wait_for(lambda: self.state_of("m-missing-metric")["checks"] >= 1)
+        self.wait_for(lambda: self.state_of("m-missing-metric")["severity"] == "unknown")
+        r, repm = self.mon("report", "m-missing-metric", "--full", "--json")
+        self.assertEqual(repm["severity"], "unknown")
+        self.assertIn("never_seen_metric", repm["coupling"]["unavailable_rule_metrics"])
+        self.assertTrue(any("never_seen_metric" in u for u in repm["unknowns"]))
+        self.mon("stop", "m-missing-metric", "--wait", "5", "--json")
+
+    def test_monitor_rotation_truncation_rollback_partial_and_fatal_continue(self):
+        log = self.case / "rot.log"
+        log.write_text("Time = 5.0\nSolving for U, Initial residual = 0.2, Final residual = 1e-3, No Iterations = 1\n",
+                       encoding="utf-8")
+        self.start_mon("m-rot", log, interval="0.06")
+        self.wait_for(lambda: self.state_of("m-rot")["checks"] >= 1)
+        # partial line split across writes
+        self.append_bytes(log, b"Time = 6.\n")
+        # time rollback within same file
+        self.append_bytes(log, "Time = 4.0\n")
+        self.wait_for(lambda: self.state_of("m-rot")["time_rollbacks"] >= 1)
+        st = self.state_of("m-rot")
+        self.assertIn("time_rollback", [a["kind"] for a in st["anomalies"]])
+        self.assertTrue(any(r.get("reason") == "time_rollback" for r in st.get("run_segments", [])))
+        # rotation via rename (distinct inode kept alive)
+        os.rename(log, self.case / "rot.log.1")
+        log.write_text("Time = 0.1\nSolving for U, Initial residual = 0.3, Final residual = 1e-3, No Iterations = 1\n",
+                       encoding="utf-8")
+        self.wait_for(lambda: self.state_of("m-rot")["files"][str(log.resolve())]["generation"] >= 1)
+        st = self.state_of("m-rot")
+        self.assertIn("log_rotation", [a["kind"] for a in st["anomalies"]])
+        rollbacks_after_rotation = st["time_rollbacks"]
+        self.assertEqual(rollbacks_after_rotation, 1)  # new generation Time=0.1 is not a rollback
+        # truncation of the same inode
+        with open(log, "r+", encoding="utf-8") as fh:
+            fh.truncate(0)
+            fh.seek(0)
+            fh.write("Time = 1.0\n")
+        self.wait_for(lambda: self.state_of("m-rot")["files"][str(log.resolve())]["generation"] >= 2)
+        st = self.state_of("m-rot")
+        self.assertIn("log_truncation", [a["kind"] for a in st["anomalies"]])
+        # partial line completion after truncation
+        self.append_bytes(log, "Solving for U, Initial residual = 0.1, Final residual = 1e-4")
+        time.sleep(0.2)
+        self.append_bytes(log, ", No Iterations = 2\n")
+        self.wait_for(lambda: ("residual.U.initial" in self.state_of("m-rot")["metrics"]
+                               and self.state_of("m-rot")["files"][str(log.resolve())]["line"] >= 2))
+        # fatal marker default continues monitoring so later evidence is not lost
+        self.append_bytes(log, "FOAM FATAL ERROR: intermediate\n")
+        self.wait_for(lambda: any(a["kind"] == "fatal_error"
+                                  for a in self.state_of("m-rot")["anomalies"]))
+        checks_f = self.state_of("m-rot")["checks"]
+        self.append_bytes(log, "Time = 2.0\n")
+        self.wait_for(lambda: self.state_of("m-rot")["physical_time"] == 2.0
+                      and self.state_of("m-rot")["checks"] > checks_f)
+        r, full = self.mon("report", "m-rot", "--full", "--json")
+        gapk = [g["kind"] for g in full["coverage"]["gaps"]]
+        self.assertIn("log_rotated", gapk)
+        self.assertIn("log_truncated", gapk)
+        self.assertIn("time_rollback", gapk)
+        self.assertTrue(full["simulation"]["time_rollbacks"] == 1)
+        self.assertEqual(full["simulation"]["status"], "running")
+        self.mon("stop", "m-rot", "--wait", "5", "--json")
+
+    def test_crash_recovery_duplicate_start_and_independent_daemon(self):
+        log = self.case / "rec.log"
+        log.write_text("Time = 1.0\nSolving for p, Initial residual = 0.4, Final residual = 1e-4, No Iterations = 1\n",
+                       encoding="utf-8")
+        self.start_mon("m-rec", log, interval="0.06", report_interval="0.15")
+        self.wait_for(lambda: self.state_of("m-rec")["checks"] >= 2)
+        # duplicate start must be rejected without spawning another daemon
+        st_before = self.state_of("m-rec")
+        r, dup = self.mon("start", "--id", "m-rec", "--cwd", str(self.case),
+                          "--log", str(log), "--interval-s", "0.06")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(dup["error_code"], "MONITOR_EXISTS")
+        self.assertEqual(self.state_of("m-rec")["daemon_pid"], st_before["daemon_pid"])
+        # no commands issued: daemon actively schedules periodic reports in background
+        self.wait_for(lambda: self.state_of("m-rec")["report_seq"] >= 2, timeout=4)
+        r, out = self.mon("report", "m-rec", "--since-seq", "1", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(any(e.get("kind") in ("scheduled", "initial", "anomaly")
+                            for e in out["entries"]))
+        # simulate host/daemon abrupt kill
+        st = self.state_of("m-rec")
+        pid = st["daemon_pid"]
+        lines_before = st["lines_read_total"]
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.15)
+        r, s1 = self.mon("status", "m-rec", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(s1["status"], "interrupted")
+        self.assertFalse(s1["alive"])
+        self.assertTrue(s1["recoverable"])
+        # append while down; recovery must continue from saved offsets without duplicates
+        self.append_bytes(log, "Time = 2.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n")
+        lines_total = 4
+        r, rec = self.mon("recover", "m-rec", "--json")
+        self.assertEqual(r.returncode, 0, rec)
+        self.assertEqual(rec["results"][0]["action"], "recovered")
+        self.wait_for(lambda: self.state_of("m-rec")["lines_read_total"] == lines_total
+                      and self.state_of("m-rec")["physical_time"] == 2.0)
+        st2 = self.state_of("m-rec")
+        self.assertEqual(st2["lines_read_total"], lines_total)
+        self.assertEqual(st2["recovered_count"], 1)
+        self.assertTrue(any(g["kind"] == "monitor_interrupted" for g in st2["gaps"]))
+        r, out2 = self.mon("report", "m-rec", "--since-seq", "0", "--json")
+        self.assertTrue(any(e.get("kind") == "recovery" for e in out2["entries"]))
+        # ask still works after recovery and monitoring keeps advancing
+        r, ans = self.mon("ask", "m-rec", "status", "--wait", "2", "--json")
+        self.assertEqual(r.returncode, 0, ans)
+        self.append_bytes(log, "Time = 3.0\n")
+        self.wait_for(lambda: self.state_of("m-rec")["physical_time"] == 3.0)
+        # stop releases process and lock; no leftover daemon
+        r, stopd = self.mon("stop", "m-rec", "--wait", "5", "--json")
+        self.assertEqual(r.returncode, 0, stopd)
+        self.assertEqual(stopd["status"], "stopped")
+        time.sleep(0.1)
+        self.assertFalse((self.state / "monitors" / "m-rec" / "daemon.lock").exists() and
+                         json.loads((self.state / "monitors" / "m-rec" / "state.json").read_text())["daemon_pid"])
+
+    def test_validation_security_normal_end_pid_isolation_and_stale_stop(self):
+        log = self.case / "v.log"
+        log.write_text("Time = 1.0\n", encoding="utf-8")
+        # argument and path validation (no state/daemon created)
+        cases = [
+            (["start", "--id", "bad1", "--cwd", str(self.case)], "INVALID_ARGS"),
+            (["start", "--id", "bad2", "--cwd", str(self.case), "--log", str(self.outside / "x.log")], "CWD_NOT_ALLOWED"),
+            (["start", "--id", "bad3", "--cwd", str(self.case), "--log",
+              str(self.home / ".ssh" / "log")], "CWD_NOT_ALLOWED"),
+            (["start", "--id", "bad4", "--cwd", str(self.case), "--log", str(log),
+              "--interval-s", "0"], "INVALID_ARGS"),
+            (["start", "--id", "bad5", "--cwd", str(self.case), "--log", str(log),
+              "--interval-s", "nan"], "INVALID_ARGS"),
+            (["start", "--id", "bad6", "--cwd", str(self.case), "--log", str(log),
+              "--rules", str(self.outside / "rules.json")], "CWD_NOT_ALLOWED"),
+        ]
+        for args, code in cases:
+            with self.subTest(args=args[:2]):
+                r, d = self.mon(*args)
+                self.assertEqual(r.returncode, 2, d)
+                self.assertEqual(d["error_code"], code)
+        bad_rules = self.case / "badrules.json"
+        bad_rules.write_text('{"metrics": [{"name": "x", "pattern": "("}]}', encoding="utf-8")
+        r, d = self.mon("start", "--id", "bad7", "--cwd", str(self.case), "--log", str(log),
+                        "--rules", str(bad_rules))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(d["error_code"], "INVALID_CONFIG")
+        r, d = self.mon("status", "does-not-exist")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(d["error_code"], "MONITOR_NOT_FOUND")
+        r, d = self.mon("list")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(d["count"], 0)
+        # stop must never signal the simulation pid
+        sim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sim.poll() is None and sim.kill(), sim.wait()))
+        self.start_mon("m-pid", log, "--pid", str(sim.pid))
+        self.wait_for(lambda: self.state_of("m-pid")["checks"] >= 1)
+        r, stopd = self.mon("stop", "m-pid", "--wait", "5", "--json")
+        self.assertEqual(r.returncode, 0, stopd)
+        self.assertIsNone(sim.poll(), "monitor stop must not kill the monitored simulation")
+        # normal end marker -> automatic final report, daemon exits, cannot resume/ask
+        log_end = self.case / "end.log"
+        log_end.write_text("Time = 1.0\nSolving for p, Initial residual = 0.1, Final residual = 1e-4, No Iterations = 1\nEnd\n",
+                           encoding="utf-8")
+        self.start_mon("m-end", log_end, report_interval="20")
+        self.wait_for(lambda: self.state_of("m-end")["status"] == "finished", timeout=5)
+        st = self.state_of("m-end")
+        self.assertEqual(st["final_reason"], "normal_end")
+        self.assertIsNone(st["daemon_pid"])
+        r, rep = self.mon("report", "m-end", "--full", "--json")
+        self.assertEqual(rep["kind"], "final")
+        self.assertIn("final_report", [e["type"] for e in self.mon("report", "m-end", "--since-seq", "0", "--json")[1]["entries"]])
+        r, ask = self.mon("ask", "m-end", "status", "--wait", "1")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(ask["error_code"], "MONITOR_BUSY")
+        r, rs = self.mon("resume", "m-end")
+        self.assertEqual(r.returncode, 2)
+        # abnormal pid exit ends monitor with failed final report
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.25)"])
+        log_ab = self.case / "ab.log"
+        log_ab.write_text("Time = 1.0\n", encoding="utf-8")
+        self.start_mon("m-ab", log_ab, "--pid", str(p.pid))
+        p.wait()
+        self.wait_for(lambda: self.state_of("m-ab")["status"] == "failed", timeout=5)
+        self.assertEqual(self.state_of("m-ab")["final_reason"], "abnormal_exit")
+        self.assertIn("process_exit", [a["kind"] for a in self.state_of("m-ab")["anomalies"]])
+        # stale stop after daemon kill writes final report safely
+        log_st = self.case / "stale.log"
+        log_st.write_text("Time = 1.0\n", encoding="utf-8")
+        self.start_mon("m-stale", log_st)
+        self.wait_for(lambda: self.state_of("m-stale")["checks"] >= 1)
+        os.kill(self.state_of("m-stale")["daemon_pid"], signal.SIGKILL)
+        time.sleep(0.12)
+        r, stopd = self.mon("stop", "m-stale", "--wait", "5", "--json")
+        self.assertEqual(r.returncode, 0, stopd)
+        self.assertEqual(stopd["status"], "stopped")
+        self.assertEqual(self.state_of("m-stale")["final_reason"],
+                         "stopped_while_daemon_not_running")
+
+    def test_parallel_monitors_alert_dedup_and_model_analysis_optional(self):
+        log1 = self.case / "p1.log"
+        log2 = self.case / "p2.log"
+        log1.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        log2.write_text("Time = 1.0\n", encoding="utf-8")
+        self.start_mon("m-p1", log1, interval="0.06", report_interval="20")
+        self.start_mon("m-p2", log2, interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of("m-p1")["checks"] >= 1
+                      and self.state_of("m-p2")["checks"] >= 1)
+        # repeated identical nonfinite line aggregates count without duplicate anomaly IDs/alerts
+        self.append_bytes(log1, "min/max(T) = nan nan\n")
+        self.wait_for(lambda: len(self.state_of("m-p1")["anomalies"]) >= 2)
+        st_a = self.state_of("m-p1")
+        ids1 = [a["id"] for a in st_a["anomalies"]]
+        outbox_path = self.state / "monitors" / "m-p1" / "outbox.jsonl"
+        reports_before = len([x for x in outbox_path.read_text().splitlines()
+                              if x.strip() and json.loads(x).get("type") == "anomaly_report"])
+        self.append_bytes(log1, "min/max(T) = inf inf\n")
+        self.wait_for(lambda: any(a.get("metric") == "min_T" and a.get("count", 0) >= 2
+                                  for a in self.state_of("m-p1")["anomalies"]))
+        st_b = self.state_of("m-p1")
+        self.assertEqual([a["id"] for a in st_b["anomalies"]], ids1)
+        reports_after = len([x for x in outbox_path.read_text().splitlines()
+                             if x.strip() and json.loads(x).get("type") == "anomaly_report"])
+        self.assertEqual(reports_after, reports_before, "repeated occurrence must not re-alert")
+        self.assertEqual(self.state_of("m-p2")["severity"], "normal")
+        self.assertEqual(self.state_of("m-p2")["anomalies"], [])
+        r, ls = self.mon("list", "--json")
+        self.assertEqual(ls["count"], 2)
+        self.assertEqual({m["monitor_id"] for m in ls["monitors"]}, {"m-p1", "m-p2"})
+        self.mon("stop", "m-p1", "--wait", "5", "--json")
+        self.mon("stop", "m-p2", "--wait", "5", "--json")
+        # model analysis is opt-in and enforced by max request budget; fake CLI only
+        self.assertFalse(self.fake_log.exists() and self.fake_entries())
+        log3 = self.case / "model.log"
+        log3.write_text("Time = 1.0\nSolving for p, Initial residual = 0.1, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        self.start_mon("m-model", log3, "--model-analysis", "--max-model-requests", "1",
+                       "--model-timeout-s", "5", interval="0.1", report_interval="0.2")
+        self.wait_for(lambda: self.state_of("m-model")["model_requests"] == 1
+                      and self.state_of("m-model")["report_seq"] >= 2, timeout=8)
+        stm = self.state_of("m-model")
+        self.assertEqual(stm["model_requests"], 1)
+        self.assertEqual(stm["model_errors"], 0)
+        self.assertTrue(self.fake_entries(), "optional model analysis should call configured fake CLI")
+        r, ans = self.mon("ask", "m-model", "status", "--wait", "2", "--analyze", "--json")
+        self.assertEqual(r.returncode, 0, ans)
+        self.assertFalse(ans["model_result"]["ok"])
+        self.assertEqual(ans["model_result"]["skipped"], "max_model_requests_reached")
+        checks_m = self.state_of("m-model")["checks"]
+        self.append_bytes(log3, "Time = 2.0\n")
+        self.wait_for(lambda: self.state_of("m-model")["physical_time"] == 2.0
+                      and self.state_of("m-model")["checks"] > checks_m)
+        r, repm = self.mon("report", "m-model", "--full", "--json")
+        self.assertEqual(repm["model"]["model_requests"], 1)
+        self.assertIn("no savings percentage is claimed", repm["model"]["savings_statement"])
+        self.assertNotIn("%", repm["model"]["savings_statement"].replace("percentage", ""))
+        self.mon("stop", "m-model", "--wait", "5", "--json")
+
+
 class TestDoctor(Base):
     def test_doctor_json_pass_and_checks(self):
         self.make_skills()
