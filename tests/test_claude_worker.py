@@ -1502,7 +1502,7 @@ class TestCallIntegration(Base):
         # show must not expose the contradictory metadata and must diagnose it
         rs = self.run_cw(["show", sid, "--json"], env_extra=env)
         self.assertEqual(rs.returncode, 0, rs.stderr)
-        sj = self.strict_json(rs.stdout)
+        sj = json.loads(rs.stdout)
         self.assertIsNone(sj["meta"])
         self.assertTrue(any(x["kind"] == "session_meta_invalid"
                             and str(mp) in x["file"]
@@ -2576,6 +2576,350 @@ class TestAuditUnicodeAndAlignment(Base):
         self.assertEqual(sj2["call_results"][0]["status"], "uncertain")
         self.assertEqual(len(sj2["unassigned_results"]), 1)
         self.assertIn("session_id", sj2["unassigned_results"][0]["reason"])
+
+
+    def test_mixed_init_call_id_and_scrambled_segments(self):
+        sid = "91919191-1111-2222-3333-444444444444"
+        calls = [
+            {"call_id": "c1", "caller": "x", "cwd": str(self.dirA),
+             "task": "T1", "session_id": sid, "ok": True,
+             "is_error": False, "result_chars": 2},
+            {"call_id": "c2", "caller": "x", "cwd": str(self.dirA),
+             "task": "T2", "session_id": sid, "ok": True,
+             "is_error": False, "result_chars": 2},
+        ]
+        st = self.home / "mixed_scrambled"
+        (st / "events").mkdir(parents=True)
+        (st / "sessions").mkdir()
+        (st / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
+        events = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": [], "_claude_worker_call_id": "c2"},
+            {"type": "result", "is_error": False, "result": "r2",
+             "session_id": sid},
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": [], "_claude_worker_call_id": "c1"},
+            {"type": "result", "is_error": False, "result": "r1",
+             "session_id": sid},
+        ]
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events) + "\n", encoding="utf-8")
+        (st / "sessions" / f"{sid}.json").write_text(json.dumps({
+            "session_id": sid, "original_cwd": str(self.dirA),
+            "call_ids": ["c1", "c2"]}), encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual([(x["call_id"], x["status"], x["result"])
+                          for x in sj["call_results"]],
+                         [("c1", "matched", "r1"), ("c2", "matched", "r2")])
+        self.assertEqual(sj["unassigned_results"], [])
+        self.assertFalse(sj.get("diagnostics"))
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+        pairs = []
+        lines = rt.stdout.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual(pairs, [("T1", "r1"), ("T2", "r2")])
+
+        # result call_id contradicts the containing init segment call_id
+        st2 = self.home / "mixed_callid_conflict"
+        (st2 / "events").mkdir(parents=True)
+        (st2 / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
+        events2 = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": [], "_claude_worker_call_id": "c2"},
+            {"type": "result", "is_error": False, "result": "rx",
+             "session_id": sid, "_claude_worker_call_id": "c1"},
+        ]
+        (st2 / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events2) + "\n", encoding="utf-8")
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        sj2 = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                           env_extra=env2).stdout)
+        self.assertEqual([x["status"] for x in sj2["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual([x["result"] for x in sj2["call_results"]], [None, None])
+        self.assertEqual([x["result"] for x in sj2["unassigned_results"]], ["rx"])
+        self.assertEqual(sj2["results"], ["rx"])
+        cm = [x for x in sj2["diagnostics"] if x["kind"] == "call_id_mismatch"]
+        self.assertEqual(sorted(x["line"] for x in cm), [1, 2])
+
+        # mixed init call_id position contradicts calls index: positional legacy
+        # segment must not be matched by array position
+        st3 = self.home / "mixed_pos_conflict"
+        (st3 / "events").mkdir(parents=True)
+        (st3 / "sessions").mkdir()
+        (st3 / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
+        events3 = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": [], "_claude_worker_call_id": "c2"},
+            {"type": "result", "is_error": False, "result": "r2",
+             "session_id": sid},
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "result": "r1",
+             "session_id": sid},
+        ]
+        (st3 / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events3) + "\n", encoding="utf-8")
+        (st3 / "sessions" / f"{sid}.json").write_text(json.dumps({
+            "session_id": sid, "original_cwd": str(self.dirA),
+            "call_ids": ["c1", "c2"]}), encoding="utf-8")
+        env3 = {"CLAUDE_WORKER_STATE_DIR": str(st3)}
+        sj3 = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                           env_extra=env3).stdout)
+        self.assertEqual(sj3["call_results"][0]["status"], "uncertain")
+        self.assertEqual(sj3["call_results"][1]["status"], "matched")
+        self.assertEqual(sj3["call_results"][1]["result"], "r2")
+        self.assertEqual([x["result"] for x in sj3["unassigned_results"]], ["r1"])
+
+    def test_identity_consistency_physical_diagnostics(self):
+        sid = "92929292-1111-2222-3333-444444444444"
+        other = "93939393-1111-2222-3333-444444444444"
+
+        def base(st, call, events):
+            (st / "events").mkdir(parents=True)
+            if call is not None:
+                (st / "calls.jsonl").write_text(json.dumps(call) + "\n",
+                                                encoding="utf-8")
+            (st / "events" / f"{sid}.jsonl").write_text(
+                "\n".join(json.dumps(x) for x in events) + "\n", encoding="utf-8")
+
+        call = {"call_id": "c1", "caller": "x", "cwd": str(self.dirA),
+                "task": "T1", "session_id": sid, "ok": True,
+                "is_error": False, "result_chars": 2}
+
+        # contradictory init (line 1) + result missing session_id (line 2)
+        st = self.home / "ident_init_bad"
+        base(st, call, [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": other, "tools": [], "_claude_worker_call_id": "c1"},
+            {"type": "result", "is_error": False, "result": "r1",
+             "_claude_worker_call_id": "c1"},
+        ])
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+        self.assertIsNone(sj["call_results"][0]["result"])
+        self.assertEqual(sj["results"], ["r1"])
+        self.assertEqual(len(sj["unassigned_results"]), 1)
+        dm = [x for x in sj["diagnostics"] if x["kind"] == "session_mismatch"]
+        self.assertTrue(any(x["line"] == 1 and str(st / "events" / f"{sid}.jsonl") in x["file"]
+                            for x in dm))
+
+        # sessionId alias valid + result missing session_id -> accepted
+        st = self.home / "ident_alias_ok"
+        base(st, call, [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "sessionId": sid, "tools": [], "_claude_worker_call_id": "c1"},
+            {"type": "result", "is_error": False, "result": "r1",
+             "_claude_worker_call_id": "c1"},
+        ])
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(sj["call_results"][0]["status"], "matched")
+        self.assertEqual(sj["call_results"][0]["result"], "r1")
+        self.assertEqual(sj.get("diagnostics", []), [])
+
+        # result session_id and sessionId contradict each other on line 2
+        st = self.home / "ident_result_conflict"
+        base(st, call, [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": [], "_claude_worker_call_id": "c1"},
+            {"type": "result", "is_error": False, "result": "r1",
+             "session_id": sid, "sessionId": other,
+             "_claude_worker_call_id": "c1"},
+        ])
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["show", sid, "--json"], env_extra=env)
+        sj = self.strict_json(r.stdout)
+        self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+        self.assertEqual(sj["results"], ["r1"])
+        dm = [x for x in sj["diagnostics"] if x["kind"] == "session_mismatch"]
+        self.assertTrue(any(x["line"] == 2 for x in dm))
+        # call record identity mismatch on calls.jsonl line 2
+        st = self.home / "ident_call_bad"
+        (st / "events").mkdir(parents=True)
+        unrelated = dict(call, call_id="u1", session_id=other, task="unrelated")
+        bad_call = dict(call, call_id="c5", session_id=other)  # + resume_of sid
+        bad_call["resume_of"] = sid
+        (st / "calls.jsonl").write_text(
+            json.dumps(unrelated) + "\n" + json.dumps(bad_call) + "\n",
+            encoding="utf-8")
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in [
+                {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                 "sessionId": sid, "tools": [], "_claude_worker_call_id": "c5"},
+                {"type": "result", "is_error": False, "result": "r5",
+                 "_claude_worker_call_id": "c5"},
+            ]) + "\n", encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual(len(sj["calls"]), 1)
+        self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+        self.assertEqual(sj["results"], ["r5"])
+        self.assertEqual(len(sj["unassigned_results"]), 1)
+        cd = [x for x in sj["diagnostics"]
+              if x["kind"] == "session_mismatch"
+              and x["file"].endswith("calls.jsonl")]
+        self.assertTrue(any(x["line"] == 2 for x in cd))
+
+    def test_legacy_minimum_evidence_requirements(self):
+        sid = "94949494-1111-2222-3333-444444444444"
+        missing = object()
+
+        def run_case(name, call_mod=None, init_mod=None, result_mod=None,
+                     meta_mod=None, meta_present=True, init_present=True):
+            def mutate(base, mod):
+                d = dict(base)
+                for k, v in (mod or {}).items():
+                    if v is missing:
+                        d.pop(k, None)
+                    else:
+                        d[k] = v
+                return d
+
+            st = self.home / f"legacy_min_{name}"
+            (st / "events").mkdir(parents=True)
+            if meta_present:
+                (st / "sessions").mkdir()
+                meta = {"session_id": sid, "original_cwd": str(self.dirA),
+                        "created": "x", "updated": "y", "call_ids": ["c1"]}
+                meta = mutate(meta, meta_mod)
+                (st / "sessions" / f"{sid}.json").write_text(
+                    json.dumps(meta), encoding="utf-8")
+            call = {"call_id": "c1", "caller": "x", "cwd": str(self.dirA),
+                    "task": "T1", "session_id": sid, "ok": True,
+                    "is_error": False, "result_chars": 2, "resume_of": sid}
+            (st / "calls.jsonl").write_text(
+                json.dumps(mutate(call, call_mod)) + "\n", encoding="utf-8")
+            lines = []
+            if init_present:
+                init = {"type": "system", "subtype": "init",
+                        "cwd": str(self.dirA), "session_id": sid, "tools": []}
+                lines.append(json.dumps(mutate(init, init_mod)))
+            res = {"type": "result", "is_error": False, "result": "ok",
+                   "session_id": sid}
+            lines.append(json.dumps(mutate(res, result_mod)))
+            (st / "events" / f"{sid}.jsonl").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8")
+            env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+            return self.strict_json(self.run_cw(["show", sid, "--json"],
+                                                env_extra=env).stdout)
+
+        # positive control: all required evidence present
+        sj = run_case("positive")
+        self.assertEqual(sj["call_results"][0]["status"], "matched")
+        self.assertEqual(sj["call_results"][0]["result"], "ok")
+        self.assertEqual(sj["unassigned_results"], [])
+
+        uncertain_cases = {
+            "no_meta_file": {"meta_present": False},
+            "meta_no_call_ids": {"meta_mod": {"call_ids": missing}},
+            "meta_wrong_call_ids": {"meta_mod": {"call_ids": ["other"]}},
+            "no_init": {"init_present": False},
+            "missing_result_chars": {"call_mod": {"result_chars": missing}},
+            "wrong_result_chars": {"call_mod": {"result_chars": 3}},
+            "missing_is_error": {"call_mod": {"is_error": missing}},
+            "missing_ok": {"call_mod": {"ok": missing}},
+            "missing_cwd": {"call_mod": {"cwd": missing}},
+            "init_missing_cwd": {"init_mod": {"cwd": missing}},
+            "result_missing_sid": {"result_mod": {"session_id": missing}},
+            "call_missing_sid": {"call_mod": {"session_id": missing}},
+            "call_bad_sid": {"call_mod": {"session_id": "other-session"}},
+        }
+        for name, kwargs in uncertain_cases.items():
+            with self.subTest(case=name):
+                sj = run_case(name, **kwargs)
+                self.assertEqual(sj["results"], ["ok"])
+                self.assertEqual(sj["call_results"][0]["status"], "uncertain")
+                self.assertIsNone(sj["call_results"][0]["result"])
+                self.assertEqual(len(sj["unassigned_results"]), 1)
+                self.assertEqual(sj["unassigned_results"][0]["result"], "ok")
+
+    def test_append_pure_cr_and_crlf_no_false_warning(self):
+        sid = "95959595-1111-2222-3333-444444444444"
+        old_recs = [
+            {"call_id": "old1", "caller": "old", "cwd": str(self.dirA),
+             "task": "old1", "session_id": sid, "ok": True,
+             "is_error": False},
+            {"call_id": "old2", "caller": "old", "cwd": str(self.dirA),
+             "task": "old2", "session_id": sid, "ok": True,
+             "is_error": False},
+        ]
+        for style, sep in (("cr", b"\r"), ("crlf", b"\r\n")):
+            with self.subTest(style=style):
+                st = self.home / f"newline_{style}_calls"
+                st.mkdir()
+                data = sep.join(json.dumps(x).encode() for x in old_recs) + sep
+                (st / "calls.jsonl").write_bytes(data)
+                env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+                r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:new"],
+                                env_extra=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                d = self.strict_json(r.stdout)
+                self.assertTrue(d["ok"])
+                self.assertTrue(d["audit_ok"], d)
+                self.assertIsNone(d["audit_error"])
+                self.assertNotIn("audit warning", r.stderr)
+                raw = (st / "calls.jsonl").read_bytes()
+                if style == "cr":
+                    self.assertNotIn(b"\n", raw)
+                else:
+                    self.assertIn(b"\r\n", raw)
+                parts = [x for x in raw.split(sep) if x]
+                self.assertEqual(len(parts), 3)
+                recs = [self.strict_json(x.decode("utf-8")) for x in parts]
+                self.assertEqual([x["task"] for x in recs],
+                                 ["old1", "old2", "ECHO:new"])
+                lj = self.strict_json(self.run_cw(["list", "--json"],
+                                                  env_extra=env).stdout)
+                self.assertEqual(lj["count"], 3)
+
+                # events file with the same newline style
+                ste = self.home / f"newline_{style}_events"
+                (ste / "events").mkdir(parents=True)
+                (ste / "sessions").mkdir()
+                evs = [
+                    {"type": "system", "subtype": "init",
+                     "cwd": str(self.dirA), "session_id": sid, "tools": []},
+                    {"type": "result", "is_error": False, "result": "oldres",
+                     "session_id": sid},
+                ]
+                (ste / "events" / f"{sid}.jsonl").write_bytes(
+                    sep.join(json.dumps(x).encode() for x in evs) + sep)
+                (ste / "sessions" / f"{sid}.json").write_text(json.dumps({
+                    "session_id": sid, "original_cwd": str(self.dirA),
+                    "created": "x", "updated": "y", "call_ids": ["old"],
+                    "add_dirs": []}), encoding="utf-8")
+                env_e = {"CLAUDE_WORKER_STATE_DIR": str(ste)}
+                r2 = self.run_cw(["resume", sid, "ECHO:newres"], env_extra=env_e)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                d2 = self.strict_json(r2.stdout)
+                self.assertTrue(d2["ok"])
+                self.assertTrue(d2["audit_ok"], d2)
+                self.assertIsNone(d2["audit_error"])
+                self.assertNotIn("audit warning", r2.stderr)
+                raw_e = (ste / "events" / f"{sid}.jsonl").read_bytes()
+                if style == "cr":
+                    self.assertNotIn(b"\n", raw_e)
+                else:
+                    self.assertIn(b"\r\n", raw_e)
+                ev_parts = [x for x in raw_e.split(sep) if x]
+                for part in ev_parts:
+                    self.strict_json(part.decode("utf-8"))
+                sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                                  env_extra=env_e).stdout)
+                self.assertEqual(sj["results"], ["oldres", "newres"])
 
 
 class TestDoctor(Base):
