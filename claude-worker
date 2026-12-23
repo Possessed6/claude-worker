@@ -7204,29 +7204,25 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
                 pass
         return backlog
 
-    # PID liveness must be known before deciding whether an end/exit drain is needed.
-    pid = (state.get("spec") or {}).get("pid")
-    if pid is not None and not state.get("pid_exited"):
-        if not _monitor_pid_alive(pid):
-            state["pid_exited"] = True
-            state["pid_exited_at"] = _monitor_iso(now)
-            res = _monitor_record_anomaly(
-                state, "process", 0, 0, 0, 0, "process_exit", "abnormal",
-                f"monitored pid {pid} is not running and no normal end marker was seen; "
-                "exit code is not observable from /proc",
-                "monitored process not running", key_extra=f"pid:{pid}",
-                metric="process_alive", value=0, value_raw="0", now=now,
-                extra={"pid": pid, "exit_code_observable": False})
-            out["anomaly_events"].append(res)
-            gap = _monitor_append_gap(
-                state, "process", "process_exit",
-                f"pid {pid} not running; no normal end marker; exit code unobservable",
-                pid=pid)
-            out["gap_events"].append(gap)
-
     backlog = run_pass()
-    _monitor_update_derived(state, alive=True, now=now)
-    partial_end_like = False
+
+    def flush_partial_paths(paths):
+        for p in paths:
+            fs = files.get(p) or {}
+            if fs.get("partial_b64"):
+                tmp_out = {"anomaly_events": [], "recovered_events": [],
+                           "gap_events": [], "lines_processed": 0,
+                           "bytes_processed": 0}
+                _monitor_flush_unterminated_tail(
+                    cfg, state, p, fs, compiled_rules, end_patterns, now, tmp_out,
+                    evidence_path=p)
+                _monitor_merge_out(out, tmp_out)
+        _monitor_recompute_source_views(state)
+
+    # A partial trailing line that itself matches an end pattern triggers a tail
+    # flush for THAT source only. Other sources' unfinished lines stay buffered
+    # until they complete or a real terminal/pid-exit drain is performed.
+    partial_end_paths = []
     for p in allowed_logs:
         fs = files.get(p) or {}
         pb = fs.get("partial_b64")
@@ -7238,12 +7234,21 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
             continue
         try:
             if any(pat.search(ptext) for pat in (end_patterns or [])):
-                partial_end_like = True
-                break
+                partial_end_paths.append(p)
         except Exception:
             continue
-    candidate = bool(state.get("end_seen") or state.get("pid_exited")
-                     or partial_end_like)
+    if partial_end_paths and not (state.get("end_seen") or state.get("pid_exited")):
+        flush_partial_paths(partial_end_paths)
+
+    # PID liveness is evaluated AFTER reading available log chunks and flushing
+    # an end-like partial tail, so a normal End already sitting in the unread
+    # backlog is not misattributed as an abnormal process exit.
+    pid = (state.get("spec") or {}).get("pid")
+    if pid is not None and not state.get("pid_exited"):
+        if not _monitor_pid_alive(pid):
+            state["pid_exited"] = True
+            state["pid_exited_at"] = _monitor_iso(now)
+    candidate = bool(state.get("end_seen") or state.get("pid_exited"))
     drain_rounds = 0
     drain_bytes = 0
     drain_incomplete = False
@@ -7269,17 +7274,24 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
                 break
         _monitor_recompute_source_views(state)
         if not drain_incomplete and backlog <= 0:
-            for p in allowed_logs:
-                fs = files.get(p) or {}
-                if fs.get("partial_b64"):
-                    tmp_out = {"anomaly_events": [], "recovered_events": [],
-                               "gap_events": [], "lines_processed": 0,
-                               "bytes_processed": 0}
-                    _monitor_flush_unterminated_tail(
-                        cfg, state, p, fs, compiled_rules, end_patterns, now, tmp_out,
-                        evidence_path=p)
-                    _monitor_merge_out(out, tmp_out)
-            _monitor_recompute_source_views(state)
+            flush_partial_paths(allowed_logs)
+    _monitor_recompute_source_views(state)
+    if (state.get("pid_exited") and not state.get("end_seen")
+            and not state.get("pid_exit_recorded")):
+        state["pid_exit_recorded"] = True
+        res = _monitor_record_anomaly(
+            state, "process", 0, 0, 0, 0, "process_exit", "abnormal",
+            f"monitored pid {pid} is not running and no normal end marker was seen; "
+            "exit code is not observable from /proc",
+            "monitored process not running", key_extra=f"pid:{pid}",
+            metric="process_alive", value=0, value_raw="0", now=now,
+            extra={"pid": pid, "exit_code_observable": False})
+        out["anomaly_events"].append(res)
+        gap = _monitor_append_gap(
+            state, "process", "process_exit",
+            f"pid {pid} not running; no normal end marker; exit code unobservable",
+            pid=pid)
+        out["gap_events"].append(gap)
     state["drain_rounds_last"] = drain_rounds
     if drain_incomplete:
         state["drain_incomplete"] = True
@@ -7395,7 +7407,9 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
             if stop_status == "unknown":
                 hit = (sev_now == "unknown")
             elif stop_status == "normal":
-                hit = True
+                hit = (sev_now == "normal")
+            elif sev_now == "unknown":
+                hit = False
             else:
                 hit = (MONITOR_SEVERITY_RANK.get(sev_now, 0) >=
                        MONITOR_SEVERITY_RANK.get(stop_status, 0))
