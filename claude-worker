@@ -1223,7 +1223,7 @@ def append_call_record(cfg, rec):
     return warnings
 
 
-def _jsonl_diag(path, lineno, kind, exc=None, detail=None):
+def _jsonl_diag(path, lineno, kind, exc=None, detail=None, error_name=None):
     if isinstance(exc, json.JSONDecodeError):
         err_name = type(exc).__name__
         desc = f"{exc.msg} at column {exc.colno}"
@@ -1231,7 +1231,7 @@ def _jsonl_diag(path, lineno, kind, exc=None, detail=None):
         err_name = type(exc).__name__
         desc = detail if detail is not None else (str(exc) or err_name)
     else:
-        err_name = "InvalidRecord"
+        err_name = error_name or "InvalidRecord"
         desc = detail or "invalid record"
     if lineno is None:
         message = f"{path}: {kind}: {err_name}: {desc}"
@@ -1240,46 +1240,96 @@ def _jsonl_diag(path, lineno, kind, exc=None, detail=None):
                    f"(possibly truncated or still being appended; {err_name}: {desc})")
     elif kind == "invalid_record_type":
         message = f"{path} line {lineno}: invalid JSONL record type ({err_name}: {desc})"
+    elif kind == "invalid_utf8":
+        message = f"{path} line {lineno}: invalid UTF-8 in JSONL record ({err_name}: {desc})"
+    elif kind == "invalid_unicode":
+        message = f"{path} line {lineno}: invalid Unicode in JSONL record ({err_name}: {desc})"
     else:
         message = f"{path} line {lineno}: invalid JSON record ({err_name}: {desc})"
-    return {"file": str(path), "line": lineno, "kind": kind,
-            "error": err_name, "message": message}
+    return {"file": _sanitize_text(str(path)), "line": lineno, "kind": kind,
+            "error": err_name, "message": _sanitize_text(message)}
+
+
+def _iter_binary_physical_lines(path):
+    with open(path, "rb") as fh:
+        buf = b""
+        eof = False
+        while True:
+            if not eof:
+                chunk = fh.read(65536)
+                if chunk:
+                    buf += chunk
+                else:
+                    eof = True
+            start = 0
+            n = len(buf)
+            while start < n:
+                j_n = buf.find(b"\n", start)
+                j_r = buf.find(b"\r", start)
+                if j_n == -1 and j_r == -1:
+                    break
+                if j_n == -1:
+                    j = j_r
+                elif j_r == -1:
+                    j = j_n
+                else:
+                    j = min(j_n, j_r)
+                if buf[j:j + 1] == b"\r":
+                    if j + 1 == n and not eof:
+                        break
+                    if j + 1 < n and buf[j + 1:j + 2] == b"\n":
+                        line = buf[start:j]
+                        start = j + 2
+                    else:
+                        line = buf[start:j]
+                        start = j + 1
+                else:
+                    line = buf[start:j]
+                    start = j + 1
+                yield line, True
+            buf = buf[start:]
+            if eof:
+                if buf:
+                    yield buf, False
+                return
 
 
 def iter_jsonl_records(path, diagnostics=None):
     """Yield (physical_lineno, dict_record) from a JSONL file.
 
-    Uses text IO's physical newline handling (LF/CRLF/CR) only, never
-    str.splitlines(), so U+2028/U+2029/U+0085 inside JSON strings stay intact.
-    Malformed lines are skipped and reported without echoing line content.
+    Splits only on physical LF/CRLF/CR bytes (never str.splitlines()), decodes
+    each line strictly as UTF-8, rejects isolated surrogate code points, and
+    reports malformed lines without echoing raw line content.
     """
     path = Path(path)
+    lineno = 0
     try:
-        fh = open(path, "r", encoding="utf-8", errors="replace", newline=None)
-    except OSError as e:
-        if diagnostics is not None:
-            diagnostics.append(_jsonl_diag(path, None, "read_error", e))
-        return
-    with fh:
-        lineno = 0
-        while True:
-            try:
-                raw = fh.readline()
-            except OSError as e:
-                if diagnostics is not None:
-                    diagnostics.append(_jsonl_diag(path, lineno + 1, "read_error", e))
-                break
-            if raw == "":
-                break
+        for raw, terminated in _iter_binary_physical_lines(path):
             lineno += 1
             if not raw.strip():
                 continue
             try:
-                obj = json.loads(raw)
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as e:
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(
+                        path, lineno, "invalid_utf8", e,
+                        detail=f"{e.reason} at byte {e.start} of line"))
+                continue
+            try:
+                obj = json.loads(text)
             except Exception as e:
-                kind = "truncated_tail" if not raw.endswith(("\n", "\r")) else "json_error"
+                kind = "truncated_tail" if not terminated else "json_error"
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(path, lineno, kind, e))
+                continue
+            cp = _first_lone_surrogate(obj)
+            if cp is not None:
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(
+                        path, lineno, "invalid_unicode",
+                        detail=f"isolated surrogate code point U+{cp:04X}",
+                        error_name="UnicodeError"))
                 continue
             if not isinstance(obj, dict):
                 if diagnostics is not None:
@@ -1288,6 +1338,10 @@ def iter_jsonl_records(path, diagnostics=None):
                         detail=f"expected JSON object, got {type(obj).__name__}"))
                 continue
             yield lineno, obj
+    except OSError as e:
+        if diagnostics is not None:
+            diagnostics.append(_jsonl_diag(path, lineno + 1 if lineno else None,
+                                           "read_error", e))
 
 
 def _dedupe_diagnostics(diagnostics):
@@ -1303,7 +1357,8 @@ def _dedupe_diagnostics(diagnostics):
 
 def emit_audit_diagnostics(diagnostics):
     for d in _dedupe_diagnostics(diagnostics):
-        print(f"claude-worker: audit warning: {d.get('message', '')}", file=sys.stderr)
+        msg = _sanitize_text(str(d.get("message", "")))
+        print(f"claude-worker: audit warning: {msg}", file=sys.stderr)
 
 
 def read_call_records(diagnostics=None):
@@ -1388,6 +1443,9 @@ def first_cwd_from_events(sid):
     found = None
     for _lineno, msg in iter_jsonl_records(p, diags):
         if msg.get("type") == "system" and msg.get("subtype") == "init":
+            ev_sid = msg.get("session_id") or msg.get("sessionId")
+            if isinstance(ev_sid, str) and ev_sid and ev_sid != sid:
+                continue
             cwd = msg.get("cwd")
             found = cwd if isinstance(cwd, str) and cwd else None
             break
@@ -1516,8 +1574,31 @@ class EventWriter:
         self.truncated = False
         self.call_id = call_id
         self.last_error = None
+        self.boundary_warnings = []
         if sid:
             self._open(sid)
+
+    def _prepare_existing_file(self):
+        fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        locked = False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            except OSError:
+                pass
+            tail = _inspect_jsonl_tail(self.path)
+            if tail.get("warning"):
+                self.boundary_warnings.append(tail["warning"])
+            if tail.get("needs_separator"):
+                _write_all(fd, b"\n")
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
 
     def _open(self, sid):
         self.sid = sid
@@ -1528,6 +1609,7 @@ class EventWriter:
             self.last_error = str(e)
             return
         try:
+            self._prepare_existing_file()
             self.size = self.path.stat().st_size if self.path.exists() else 0
             self.fh = open(self.path, "a", encoding="utf-8")
             try:
@@ -1548,6 +1630,7 @@ class EventWriter:
     def _write_line(self, line):
         if self.fh is None or self.stopped or self.truncated:
             return False
+        line = _sanitize_text(line)
         b = len(line.encode("utf-8")) + 1
         if self.size + b > self.cap:
             self.stopped = True
@@ -1561,7 +1644,7 @@ class EventWriter:
                 self.fh.write(marker)
                 self.fh.flush()
                 os.chmod(self.path, 0o600)
-            except OSError as e:
+            except (OSError, UnicodeError) as e:
                 self.last_error = str(e)
             return False
         try:
@@ -1569,7 +1652,7 @@ class EventWriter:
             self.fh.flush()
             self.size += b
             return True
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             self.last_error = str(e)
             return False
 
@@ -2103,6 +2186,7 @@ def do_call(args, cfg, task, resume_sid=None):
         display_cap_chars = max(4 * 1024 * 1024, int(float(cfg.get("transcript_max_mb", 4)) * 1024 * 1024 * 2))
         audit_warnings = []
         display_truncated = [False]
+        result_unicode_warned = [False]
 
         sid = resume_sid
         actual_sid = None
@@ -2170,6 +2254,13 @@ def do_call(args, cfg, task, resume_sid=None):
                 saw_result = True
                 r = msg.get("result")
                 if isinstance(r, str):
+                    if _first_lone_surrogate(r) is not None:
+                        r = _sanitize_text(r)
+                        if not result_unicode_warned[0]:
+                            audit_warnings.append(
+                                "model result contained isolated Unicode surrogate code points; "
+                                "invalid code points replaced with U+FFFD")
+                            result_unicode_warned[0] = True
                     result_text = r
                 if msg.get("usage") is not None:
                     usage = msg.get("usage")
@@ -2248,6 +2339,8 @@ def do_call(args, cfg, task, resume_sid=None):
         events_path = event_writer.path
         if event_writer.last_error:
             audit_warnings.append(f"events writer error: {event_writer.last_error}")
+        if event_writer.boundary_warnings:
+            audit_warnings.extend(event_writer.boundary_warnings)
         stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
         duration_s = round(time.monotonic() - t_run_start, 3)
 
@@ -2373,10 +2466,14 @@ def do_call(args, cfg, task, resume_sid=None):
             "events": str(events_path) if events_path else None,
             "binary": binary,
             "events_truncated": event_writer.truncated,
-            "audit_warnings": audit_warnings,
+            "audit_warnings": list(audit_warnings),
         }
         try:
-            append_call_record(cfg, rec)
+            boundary_warnings = append_call_record(cfg, rec)
+            if boundary_warnings:
+                audit_warnings.extend(boundary_warnings)
+                out_payload["audit_ok"] = False
+                out_payload["audit_error"] = "; ".join(audit_warnings)
         except Exception as e:
             audit_warnings.append(f"calls.jsonl append failed: {e}")
             out_payload["audit_ok"] = False
@@ -2423,7 +2520,7 @@ def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
         audit_ok=False, audit_error=audit_msg,
     )
     try:
-        append_call_record(cfg, {
+        boundary_warnings = append_call_record(cfg, {
             "ts": iso_now(), "call_id": call_id,
             "caller": str(getattr(args, "caller", None) or "unknown"),
             "cwd": cwd, "original_cwd": original_cwd,
@@ -2434,9 +2531,12 @@ def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
             "duration_s": duration_s, "queue_duration_s": queue_duration_s,
             "timeout": None, "audit_ok": False, "audit_warnings": [audit_msg],
             "events_truncated": False, "transcript": None, "events": None,
-        })
+        }) or []
     except Exception:
-        pass
+        boundary_warnings = []
+    if boundary_warnings:
+        audit_msg = audit_msg + "; " + "; ".join(boundary_warnings)
+        payload["audit_error"] = audit_msg
     print(f"claude-worker: audit warning: {audit_msg}", file=sys.stderr)
     print(dumps_json(payload, ensure_ascii=False))
     return 1
