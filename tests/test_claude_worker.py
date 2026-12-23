@@ -3259,6 +3259,84 @@ class TestReliabilityV128(Base):
             self.assertFalse(evp.exists())
 
 
+    def test_p2_diagnostic_positions_duplicate_event_keys_and_unknown_line(self):
+        sid = "12852812-1111-2222-3333-444444444444"
+        st, env = self.make_state("v128_diag_positions")
+        mp = st / "sessions" / f"{sid}.json"
+        # malformed JSON has no fabricated line number; message says line unknown
+        mp.write_text('{\n  "session_id": "x",\n  broken\n}\n', encoding="utf-8")
+        (st / "events" / f"{sid}.jsonl").write_text(
+            json.dumps({"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                        "session_id": sid, "tools": []}) + "\n", encoding="utf-8")
+        rs = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env).stdout)
+        md = [x for x in rs.get("diagnostics", [])
+              if x.get("kind") == "session_meta_invalid"][0]
+        self.assertIsNone(md["line"])
+        self.assertIn("line unknown", md["message"])
+        # duplicate JSON identity key in events line 3 is rejected/skipped with physical line
+        mp.unlink()
+        ev_lines = [
+            json.dumps({"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                        "session_id": sid, "tools": [], "_claude_worker_call_id": "c1"}),
+            json.dumps({"type": "result", "is_error": False, "result": "ok",
+                        "session_id": sid, "_claude_worker_call_id": "c1"}),
+            ('{"type":"result","is_error":false,"result":"bad",'
+             f'"session_id":"{sid}","session_id":"{sid}",'
+             '"_claude_worker_call_id":"c1"}'),
+        ]
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(ev_lines) + "\n", encoding="utf-8")
+        call = {"call_id": "c1", "caller": "x", "cwd": str(self.dirA),
+                "task": "T", "session_id": sid, "ok": True,
+                "is_error": False, "result_chars": 2}
+        (st / "calls.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        dup = [x for x in sj.get("diagnostics", [])
+               if x.get("kind") == "duplicate_identity_key"]
+        self.assertTrue(dup)
+        self.assertEqual(dup[0]["line"], 3)
+        self.assertIn("session_id", dup[0]["message"])
+        # valid result on line 2 still aligns
+        self.assertEqual(sj["results"], ["ok"])
+        self.assertEqual(sj["call_results"][0]["status"], "matched")
+        self.assertEqual(sj["call_results"][0]["association_source"], "explicit_call_id")
+        # cross-file event/call conflict diagnostic names both physical lines and field
+        call_bad = dict(call, session_id="12852813-1111-2222-3333-444444444444")
+        (st / "calls.jsonl").write_text(
+            json.dumps(call) + "\n" + json.dumps(call_bad) + "\n", encoding="utf-8")
+        sj2 = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                           env_extra=env).stdout)
+        self.assertTrue(any(x.get("kind") == "session_mismatch"
+                            and x["file"].endswith("calls.jsonl")
+                            and x.get("line") == 2 and "session_id" in x["message"]
+                            for x in sj2.get("diagnostics", [])))
+        # legacy positional rejection diagnostic points at events result physical line
+        st2, env2 = self.make_state("v128_crossfile")
+        sid2 = "12852814-1111-2222-3333-444444444444"
+        call2 = dict(call, call_id="c2", session_id=sid2, result_chars=2)
+        (st2 / "calls.jsonl").write_text(json.dumps(call2) + "\n", encoding="utf-8")
+        ev2 = "\n".join(json.dumps(x) for x in [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid2, "tools": [], "_claude_worker_call_id": "c2"},
+            {"type": "result", "is_error": False, "result": "r2",
+             "session_id": "12852815-1111-2222-3333-444444444444",
+             "_claude_worker_call_id": "c2"},
+        ]) + "\n"
+        (st2 / "events" / f"{sid2}.jsonl").write_text(ev2, encoding="utf-8")
+        sj3 = self.strict_json(self.run_cw(["show", sid2, "--json"],
+                                           env_extra=env2).stdout)
+        self.assertEqual(sj3["call_results"][0]["status"], "uncertain")
+        diags = [x for x in sj3.get("diagnostics", [])
+                 if x.get("kind") in ("session_mismatch", "legacy_validation_failed")]
+        cross = [x for x in diags if x["line"] == 2
+                 and x["file"].endswith(f"{sid2}.jsonl")]
+        self.assertTrue(cross)
+        self.assertTrue(any("session_id" in x["message"]
+                            and "calls.jsonl line 1" in x["message"]
+                            and "init line 1" in x["message"] for x in cross))
+
+
 class TestMonitor(Base):
     def setUp(self):
         super().setUp()
@@ -3850,6 +3928,59 @@ class TestMonitor(Base):
         self.assertIn("no savings percentage is claimed", repm["model"]["savings_statement"])
         self.assertNotIn("%", repm["model"]["savings_statement"].replace("percentage", ""))
         self.mon("stop", "m-model", "--wait", "5", "--json")
+
+
+    def test_model_analysis_ask_and_failure_isolated_from_monitoring(self):
+        log = self.case / "mq.log"
+        log.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                       encoding="utf-8")
+        self.start_mon("m-ask-model", log, "--model-analysis", "--max-model-requests", "2",
+                       "--model-timeout-s", "5", interval="0.1", report_interval="20")
+        self.wait_for(lambda: self.state_of("m-ask-model")["checks"] >= 1)
+        self.assertFalse(self.fake_log.exists() and self.fake_entries())
+        r, ans = self.mon("ask", "m-ask-model", "what is the status?", "--analyze",
+                          "--wait", "4", "--json")
+        self.assertEqual(r.returncode, 0, ans)
+        self.assertIsNotNone(ans["model_result"])
+        self.assertTrue(ans["model_result"]["ok"])
+        self.assertEqual(ans["model_result"]["purpose"], "ask")
+        self.assertIn("模型分析结果", ans["reply_text"])
+        self.assertEqual(self.state_of("m-ask-model")["model_requests"], 1)
+        self.assertTrue(self.fake_entries())
+        checks = self.state_of("m-ask-model")["checks"]
+        self.append_bytes(log, "Time = 2.0\n")
+        self.wait_for(lambda: self.state_of("m-ask-model")["physical_time"] == 2.0
+                      and self.state_of("m-ask-model")["checks"] > checks)
+        self.mon("stop", "m-ask-model", "--wait", "5", "--json")
+        # model failure (unavailable binary) is recorded separately and never stops monitoring
+        badcfg = self.home / "bad_binary_config.toml"
+        badcfg.write_text(
+            f'allowed_roots = ["{self.root}"]\nbinary = "{self.home / "missing-claude"}"\n',
+            encoding="utf-8")
+        log2 = self.case / "mf.log"
+        log2.write_text("Time = 1.0\n", encoding="utf-8")
+        env = {"CLAUDE_WORKER_CONFIG": str(badcfg)}
+        r = self.run_cw(["monitor", "start", "--id", "m-model-fail", "--cwd", str(self.case),
+                         "--log", str(log2), "--interval-s", "0.1",
+                         "--report-interval-s", "0.2", "--control-poll-s", "0.03",
+                         "--duration-s", "20", "--model-analysis",
+                         "--max-model-requests", "2", "--model-timeout-s", "2",
+                         "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = json.loads(r.stdout)
+        self._monitor_cleanup.append((self.state, "m-model-fail"))
+        self.wait_for(lambda: self.state_of("m-model-fail")["model_requests"] >= 1
+                      and self.state_of("m-model-fail")["model_errors"] >= 1, timeout=8)
+        stm = self.state_of("m-model-fail")
+        self.assertEqual(stm["status"], "running")
+        self.assertEqual(stm["severity"], "normal")  # monitor failure is not simulation failure
+        checks = stm["checks"]
+        self.append_bytes(log2, "Time = 2.0\n")
+        self.wait_for(lambda: self.state_of("m-model-fail")["physical_time"] == 2.0
+                      and self.state_of("m-model-fail")["checks"] > checks)
+        r2 = self.run_cw(["monitor", "stop", "m-model-fail", "--wait", "5", "--json"],
+                         env_extra=env)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
 
 
 class TestDoctor(Base):

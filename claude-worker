@@ -3501,6 +3501,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     unassigned_out = []
     for e, reason in unassigned:
         src = origin_of(e)
+        if src == "unverified" and e.get("segment_index") is not None:
+            src = "legacy_inferred"
         unassigned_out.append({
             "index": e["index"],
             "call_id": e.get("call_id") or e.get("init_call_id"),
@@ -3649,11 +3651,20 @@ def cmd_show(args, cfg):
     meta, meta_problem, _meta_exists, meta_detail = inspect_session_meta_detail(sid)
     if meta_problem:
         diagnostics.append(_meta_diagnostic(sid, meta_detail))
-    call_entries = [(lineno, rec) for lineno, rec in read_call_records_with_lines(diagnostics)
-                    if _call_mentions_session(rec, sid)]
+    ev_path = STATE_DIR / "events" / f"{sid}.jsonl"
+    event_call_ids = set()
+    if ev_path.is_file() and not ev_path.is_symlink():
+        for _ln, emsg in iter_jsonl_records(ev_path, None):
+            ecid = emsg.get("_claude_worker_call_id")
+            if isinstance(ecid, str) and ecid:
+                event_call_ids.add(ecid)
+    call_entries = []
+    for lineno, rec in read_call_records_with_lines(diagnostics):
+        if (_call_mentions_session(rec, sid)
+                or (isinstance(rec.get("call_id"), str) and rec.get("call_id") in event_call_ids)):
+            call_entries.append((lineno, rec))
     calls = [rec for _lineno, rec in call_entries]
     call_lines = [lineno for lineno, _rec in call_entries]
-    ev_path = STATE_DIR / "events" / f"{sid}.jsonl"
     tr_dir = STATE_DIR / "transcripts"
     trs = sorted(str(p) for p in tr_dir.glob(f"*-{sid}.html")) if tr_dir.is_dir() else []
     if args.paths and not args.json:
@@ -5575,6 +5586,19 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         unknowns.append("configured_rule_metrics_not_observed: " + ", ".join(unavailable_rules))
     if not state.get("metrics"):
         unknowns.append("no numerical metrics were parsed from logs")
+    if not any(k.startswith("residual.") for k in (state.get("metrics") or {})):
+        unknowns.append("residual indicators unavailable: no residual lines parsed")
+    if "courant_max" not in (state.get("metrics") or {}):
+        unknowns.append("Courant indicators unavailable: no Courant lines parsed")
+    if "deltaT" not in (state.get("metrics") or {}):
+        unknowns.append("time-step (deltaT) indicator unavailable: no deltaT line parsed")
+    if not any(k.startswith("min_") or k.startswith("max_")
+               for k in (state.get("metrics") or {})):
+        unknowns.append("field min/max indicators unavailable: no min/max lines or rules observed")
+    if int(state.get("no_growth_checks", 0)) >= 3:
+        unknowns.append(
+            f"log has not grown for {state.get('no_growth_checks')} consecutive checks; "
+            "may be normal compute or a stalled simulator, cannot confirm from log alone")
     if state.get("spec", {}).get("pid") is None:
         unknowns.append("no --pid configured; process exit cannot be observed (only log markers)")
     unknowns.append("remaining_time/ETA unavailable: no target physical time or end-time configured")
@@ -5848,7 +5872,11 @@ def _monitor_brief_text(report, state):
                  f"data={report['data_status']} severity={report['severity']}")
     sim = report["simulation"]
     lines.append(f"进度: Time={sim.get('physical_time')} iteration={sim.get('iteration')} "
-                 f"phase={sim.get('phase')} pid={sim.get('pid')} end_seen={sim.get('end_seen')}")
+                 f"phase={sim.get('phase')} pid={sim.get('pid')} end_seen={sim.get('end_seen')} "
+                 f"progress={sim.get('progress_state')} "
+                 f"lines_per_s={sim.get('lines_per_s_total')} "
+                 f"no_growth_checks={sim.get('no_growth_checks')} "
+                 f"eta={(sim.get('eta_s') if sim.get('eta_s') is not None else 'unknown')}")
     s = report["summary"]
     lines.append(f"异常: total={s['anomalies_total']} active={s['anomalies_active']} "
                  f"recovered={s['anomalies_recovered']} counts={s['anomaly_counts_by_severity']} "
@@ -5871,6 +5899,16 @@ def _monitor_brief_text(report, state):
                 lines.append("  - " + str(a))
     else:
         lines.append("  (no anomalies recorded)")
+    mm = report["numerical_stability"].get("min_max_fields") or {}
+    if mm:
+        parts = []
+        for k in sorted(mm):
+            m = mm[k]
+            parts.append(f"{k}: first={m.get('first')} last={m.get('last')} "
+                         f"min={m.get('min')} max={m.get('max')} trend={m.get('trend')}")
+        lines.append("场极值观测: " + "; ".join(parts[:12]))
+    else:
+        lines.append("场极值观测: unavailable (no min/max lines or rules parsed)")
     res = report["numerical_stability"].get("residual_observations") or {}
     if res:
         latest = []
@@ -6379,9 +6417,12 @@ def _monitor_apply_update_spec(cfg, state, new_spec):
     for k in required_same:
         if k in new_spec and new_spec.get(k) != old.get(k):
             raise WorkerError("INVALID_ARGS", f"monitor update cannot change {k}")
-    for k in ("interval_s", "report_interval_s"):
+    for k in ("interval_s", "report_interval_s", "control_poll_s", "model_timeout_s"):
         if k in new_spec:
             spec[k] = _monitor_validate_number(new_spec[k], k)
+    if "max_read_bytes" in new_spec:
+        spec["max_read_bytes"] = _monitor_validate_number(
+            new_spec["max_read_bytes"], "max_read_bytes", integer=True)
     if "duration_s" in new_spec:
         spec["duration_s"] = (None if new_spec["duration_s"] is None
                               else _monitor_validate_number(new_spec["duration_s"], "duration_s"))
@@ -6600,6 +6641,10 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                 del processed[:len(processed) - 2000]
         ack["at"] = _monitor_iso()
         changed = True
+        try:
+            _monitor_save_state(root, state)
+        except Exception:
+            pass
         _monitor_atomic_write_json(root / "acks" / f"{reqid or uuid.uuid4().hex}.json", ack)
         try:
             os.replace(str(p), str(p) + ".done")
