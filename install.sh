@@ -14,15 +14,26 @@ ln -sf "$REPO_DIR/claude-worker" "$HOME/.local/bin/claude-worker"
 ln -sf "$REPO_DIR/claude-worker-sync" "$HOME/.local/bin/claude-worker-sync"
 
 # Scheme B: two independent regular SKILL.md files (kept identical by this
-# installer; doctor checks consistency). Avoids relying on symlink handling by
-# each agent host.
+# installer; doctor checks consistency and reference copies). Avoids relying on
+# symlink handling by each agent host.
 install -m 644 "$REPO_DIR/SKILL.md" "$HOME/.agents/skills/claude-worker/SKILL.md"
 install -m 644 "$REPO_DIR/SKILL.md" "$HOME/.claude/skills/claude-worker/SKILL.md"
+
+# On-demand reference files and templates must be deployed next to both skill
+# copies so relative references/... links resolve in each agent host.
+for skill_dir in "$HOME/.agents/skills/claude-worker" "$HOME/.claude/skills/claude-worker"; do
+  mkdir -p "$skill_dir/references"
+  install -m 644 "$REPO_DIR"/references/*.md "$skill_dir/references/"
+done
 
 if [ -f "$REPO_DIR/agents/openai.yaml" ]; then
   mkdir -p "$HOME/.agents/skills/claude-worker/agents"
   install -m 644 "$REPO_DIR/agents/openai.yaml" "$HOME/.agents/skills/claude-worker/agents/openai.yaml"
 fi
+
+# Deployment docs stay beside config.toml; never overwrite an existing config.toml.
+install -m 644 "$REPO_DIR/README.md" "$HOME/.config/claude-worker/README.md"
+install -m 644 "$REPO_DIR/PRIVACY.md" "$HOME/.config/claude-worker/PRIVACY.md"
 
 if [ ! -f "$HOME/.config/claude-worker/config.toml" ]; then
   install -m 600 "$REPO_DIR/config.example.toml" "$HOME/.config/claude-worker/config.toml"
