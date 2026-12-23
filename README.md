@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.1**（2026-12-23 工程化升级版 + 验收补丁，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.2**（2026-12-23 工程化升级 + 验收补丁 + Codex 验收改进，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -85,9 +85,11 @@ claude-worker doctor --no-probe
 claude-worker doctor --json
 ```
 
-`run` / `resume` 选项：`--cwd DIR`、`--add-dir DIR`（可重复）、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`（任务写 `-` 从 stdin 读）、`--resume SESSION_ID`（run 用）。`--write` 仅在配置 `allow_write = true` 时可用，默认拒绝。
+`run` / `resume` 选项：`--cwd DIR`、`--add-dir DIR`（可重复）、`--clear-add-dirs`、`--dry-run`、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`（任务写 `-` 从 stdin 读）、`--resume SESSION_ID`（run 用）。`--write` 仅在配置 `allow_write = true` 时可用，默认拒绝。
 
 - `--add-dir DIR`：让 Worker 额外读取另一个目录（推荐：`--cwd` 设为算例或项目目录，再用 `--add-dir` 补充关联源码目录，不要把 `--cwd` 设成过宽的祖先目录）。每个目录都用 realpath 校验：不存在/不是目录报 `INVALID_CWD`（exit 2，不启动子进程），不在 `allowed_roots` 内报 `CWD_NOT_ALLOWED`（exit 2，不启动子进程）；与 `cwd` 相同或重复的目录去重后忽略。敏感路径 `deny_paths`/`deny_name_globs` 仍然生效。`calls.jsonl`、`sessions/<sid>.json` 和返回 JSON 的 `add_dirs` 字段都会记录它；`resume` 不传 `--add-dir` 时从会话元数据恢复并重新校验，显式传入则以新值为准并更新记录。
+- `--clear-add-dirs`：`resume` 时清除继承的 `add_dirs`（不能与 `--add-dir` 同时使用）。
+- `--dry-run`：只做参数/目录/配置/权限/二进制等预检并输出计划（`dry_run: true`、`would_run`、`state`），不启动 Worker、不发起模型请求、不写审计记录、不创建状态目录。
 - **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
 
 返回 JSON（成功与失败结构一致，缺失值为 `null`）：
@@ -107,12 +109,14 @@ claude-worker doctor --json
   "transcript": "/home/USER/.local/state/claude-worker/transcripts/…html",
   "events": "/home/USER/.local/state/claude-worker/events/<sid>.jsonl",
   "timeout": null, "exit_code": 0,
-  "audit_ok": true, "audit_error": null
+  "audit_ok": true, "audit_error": null,
+  "dry_run": false
 }
 ```
 
 - 退出码：`0` 成功；`1` 运行失败（超时 / 模型错误 / 结果缺失 / session 不一致 / 被信号中断）；`2` 预检失败（参数、配置、目录护栏、写保护、锁/排队、二进制缺失等）；`3` 内部错误。
 - `total_cost_usd` / `estimated_cost_usd` 是 Claude Code 客户端按 Anthropic 计价做的**估算**，走第三方网关（如 DeepSeek）时不是实际账单金额。
+- `--dry-run` 在相同字段基础上返回 `dry_run: true`、`would_run`（binary/cwd/add_dirs/readonly/resumed/超时/预算等计划）与 `state`（状态目录存在性与权限问题列表），不触发模型。
 
 ## 5. 配置字段及默认值
 
@@ -132,7 +136,7 @@ claude-worker doctor --json
 | `default_budget_usd` | `0` | >0 时作为默认 `--max-budget-usd` |
 | `deny_paths` | 见示例 | 敏感路径黑名单（绝对路径或 `~/...`），默认含 SSH/云凭据/浏览器凭据/`~/.claude`/`sync.env` 等 |
 | `extra_deny_paths` | `[]` | 追加的敏感路径 |
-| `deny_name_globs` | 见示例 | 敏感文件名模式（`.env*`、`*.pem`、`*.key`、`id_rsa*` 等） |
+| `deny_name_globs` | 见示例 | 敏感文件名模式（`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*` 等） |
 | `log_thinking` | `false` | 是否记录/显示模型内部推理内容（默认不记录不展示） |
 | `events_total_cap_mb` | `1024` | `events/` 目录总量封顶 |
 | `transcripts_total_cap_mb` | `256` | `transcripts/` 目录总量封顶 |
@@ -157,7 +161,7 @@ claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration/mhr_cases/4.2Ma_con
 
 任务说明里要写清**目录结构和范围**（几行即可，不要贴完整递归目录树）：`--cwd` / `--add-dir` 各自的角色与关键子目录、唯一权威路径、需要忽略的副本/编译产物/其他算例。例如：`--cwd` 是本任务算例（`0/`、`constant/`、`system/`）；`--add-dir` 是求解器源码（只看 `src/` 与 `applications/solvers/hy2Foam/`，`platforms/` 编译产物不看）；权威来源为某路径；存在同名旧副本/归档时列出并忽略；只允许在以上目录内查询。若主 Agent 自己不确定结构，先自己做一次廉价只读查看（`ls` / `find -maxdepth 2` / 小范围 Glob）再派任务；并要求 Worker 报告实际使用的路径、发现与说明不符或存在多个候选时明确指出。续聊切换算例/目录时要显式传 `--cwd` / `--add-dir`。
 
-任务说明还应写清：要回答的问题与交付/验收口径、项目术语与已知约束、具体锚点（文件/符号/日志关键词或时间范围）、歧义时报告缺口和假设而不扩大搜索或猜测。大文件先 `Grep` 定位再读局部；同一主题用 `resume` 复用上下文，不同主题/算例开新会话。Worker 不能再派 Worker，也不能运行/编译/联网。
+任务说明还应写清：要回答的问题与交付/验收口径、项目术语与已知约束、具体锚点（文件/符号/日志关键词或时间范围）、歧义时报告缺口和假设而不扩大搜索或猜测。大文件先 `Grep` 定位再读局部；同一主题用 `resume` 复用上下文，不同主题/算例开新会话。Worker 不能再派 Worker，也不能运行/编译/联网。完整可复用的任务模板、委派决策表、汇报篇幅档位（简报/标准/深入）与科研并行分工示例见 `SKILL.md`。
 
 ## 7. 续聊
 
@@ -168,8 +172,9 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 ```
 
 - 续聊默认恢复会话原始工作目录 `original_cwd`（来自 `sessions/<sid>.json`；历史会话依次回退到 events 的 init 事件 cwd、calls 索引），不会静默使用调用方当前目录；无法确定时要求显式 `--cwd`。
-- 显式 `--cwd` 切换目录会重新校验 `allowed_roots`；`original_cwd` 保持不变。
-- `add_dirs` 同样从 `sessions/<sid>.json` 恢复并重新做存在性与 `allowed_roots` 校验（恢复的目录越界报 `CWD_NOT_ALLOWED`、缺失报 `INVALID_CWD`，且不启动子进程）；显式 `--add-dir` 以新值为准并更新元数据。
+- 显式 `--cwd` 只对本次调用生效：会重新校验 `allowed_roots`，但**不改变** `original_cwd`；下次不传 `--cwd` 的续聊仍回到会话最初目录。
+- `add_dirs` 同样从 `sessions/<sid>.json` 恢复并重新做存在性与 `allowed_roots` 校验（恢复的目录越界报 `CWD_NOT_ALLOWED`、缺失报 `INVALID_CWD`，且不启动子进程）；显式 `--add-dir` 以新值为准并**持久化更新**会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同用）。
+- 切换独立算例/目录时优先**新建会话**（避免历史上下文与新目录混用）；`resume` 会继承历史 `add_dirs`，只切 `--cwd` 不会清掉它们。
 - 同一 `session_id` 同时只能有一个 `resume`；底层返回的 session_id 与请求不一致会报 `SESSION_ID_MISMATCH`。
 
 ## 8. 并发调用
@@ -195,7 +200,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 三个概念区分开：
 
 - **允许在哪个目录启动**：`allowed_roots`，realpath 前缀校验（防 `..` 和符号链接逃逸）。应优先用**最小的 `--cwd` 加 `--add-dir`** 来组合多个目录（例如 `--cwd` 只设算例目录、`--add-dir` 指向求解器源码目录），而不是把 `--cwd` 设成很宽的祖先目录；每个 `--add-dir` 同样做 realpath 与 `allowed_roots` 校验，并继续受 `deny_paths`/`deny_name_globs` 约束。
-- **允许读取哪些文件**：默认只读工具 `Glob/Grep/Read` 只在工作目录/附加目录内无需审批；外部路径在 `--permission-prompts none` 下自动被拒。另外对 `deny_paths` / `extra_deny_paths` / `deny_name_globs` 做两层拦截：Claude Code 官方 `permissions.deny` 的 `Read(...)` 规则（进程级 `--settings`，不改用户全局配置）+ `PreToolUse` hook 按实际 `tool_input` 路径（含 realpath）判断（Glob 拒绝绝对路径和 `..` 遍历模式）。默认拒绝 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.config/gcloud`、`~/.config/gh`、`~/.kube`、`~/.docker`、`.netrc`、`.git-credentials`、`.gitconfig`、`.config/git`、`.npmrc`、`.pypirc`、`.pgpass`、shell history、`~/.claude`、`~/.config/claude-worker/sync.env`、审计目录本身，以及 `.env*`、`*.pem`、`*.key`、`id_rsa*` 等文件名模式。
+- **允许读取哪些文件**：默认只读工具 `Glob/Grep/Read` 只在工作目录/附加目录内无需审批；外部路径在 `--permission-prompts none` 下自动被拒。另外对 `deny_paths` / `extra_deny_paths` / `deny_name_globs` 做两层拦截：Claude Code 官方 `permissions.deny` 的 `Read(...)` 规则（进程级 `--settings`，不改用户全局配置）+ `PreToolUse` hook 按实际 `tool_input` 路径（含 realpath）判断（Glob 拒绝绝对路径和 `..` 遍历模式）。默认拒绝 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.config/gcloud`、`~/.config/gh`、`~/.kube`、`~/.docker`、`.netrc`、`.git-credentials`、`.gitconfig`、`.config/git`、`.npmrc`、`.pypirc`、`.pgpass`、shell history、`~/.claude`、`~/.config/claude-worker/sync.env`、审计目录本身，以及 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*` 等文件名模式。
 - **允许将哪些内容发送给外部模型**：Worker 的模型与网关由 Claude Code 配置决定（本机为 DeepSeek）；任务文本、读取的文件内容和工具结果都会发送给该外部模型。wrapper 只能按路径/文件名做合理拦截，**不是完整沙箱**：递归 Grep/Glob 在父目录搜索时对子目录的过滤依赖 Claude Code 的 deny 规则尽力而为，无法保证 100%；不要把不允许外发的数据交给 Worker。
 
 ## 12. 数据外发及隐私说明
@@ -241,6 +246,8 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 - **读敏感文件被拒**：这是预期行为（permissions.deny 或 `__guard` hook）；确需读取时修改 `deny_paths`/`extra_deny_paths`，但请先评估数据外发风险。
 - **找不到历史**：`claude -p` 会话不进 Claude Code 历史选择器；看 `transcripts/` 或 `claude --resume <id>`。
 - **skill 未被触发**：显式提 `claude-worker`；或把规则写进调用方的 `CLAUDE.md`/`AGENTS.md`。
+- **Codex 沙箱里 `ECONNREFUSED` / 耗时异常长**：受限沙箱可能拦截 Worker 的网络访问或审计目录写入（实测受限沙箱里 `doctor` 探针 `ECONNREFUSED` 耗时约 178 s，获准沙箱外 3.86 s PASS）。先确认宿主权限，必要时通过宿主审批机制在沙箱外执行；不要在相同条件下反复重试。
+- **失败处理**：按错误码处理（`CWD_NOT_ALLOWED` 查路径、`WRITE_DISABLED` 由主 Agent 处理修改任务、`SESSION_BUSY` 等待或新会话、`STALL_TIMEOUT`/`TOTAL_TIMEOUT` 拆小或调超时、`MODEL_ERROR` 查错误与模型服务、`AUDIT_ERROR` 查审计目录、`ECONNREFUSED` 查宿主沙箱/网络）；避免无限重试，保留 `session_id`/`call_id` 用 `show`/`list --status failed` 排查。
 
 ## 15. 版本升级及回滚
 

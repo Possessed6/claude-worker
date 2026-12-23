@@ -28,6 +28,20 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 
 本 Skill 不覆盖宿主 Agent 的权限、系统指令和用户的明确约束；有冲突时以宿主权限和用户要求为准。
 
+## 委派决策规则（默认倾向）
+
+| 任务形态 | 推荐执行方式 |
+|---|---|
+| 查一个参数、读取少量文件 | 主 Agent 直接完成 |
+| 跨多个文件追踪变量或调用链 | 单个 Worker |
+| 算例配置与求解器源码对照 | Worker + `--add-dir` |
+| 几个相互独立的物理模块分析 | 并行多个 Worker（建议 2–4 个，各给独立范围） |
+| 同一问题的深入追问 | `resume <session_id>` 复用上下文 |
+| 修改代码、执行计算、最终科研判断 | 主 Agent（需用户确认） |
+| Worker 已经读过的大量源码 | 优先续聊，主 Agent 定点复核 |
+
+当预计需要大量只读工具调用、阅读大量上下文，且任务能够独立描述时，主 Agent 应优先考虑主动委派，无需等待用户再次明确提出使用 Worker。
+
 ## 调用规范
 
 ```bash
@@ -48,11 +62,14 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 /home/mhr23/.local/bin/claude-worker list --limit 20
 /home/mhr23/.local/bin/claude-worker list --json --caller agent-test --status failed
 /home/mhr23/.local/bin/claude-worker doctor
+
+# 只做预检、不启动 Worker（不耗模型）：检查目录/配置/权限/参数
+/home/mhr23/.local/bin/claude-worker run --dry-run --cwd "<绝对路径>" --add-dir "<目录>" "<任务>"
 ```
 
 实际支持的参数（完整列表见 `claude-worker run --help`）：
 
-- `run`：`--cwd DIR`、`--add-dir DIR`（可重复；同样校验 allowed_roots 与存在性）、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`、`--resume SESSION_ID`（`--write` 默认禁用，不要使用）
+- `run`：`--cwd DIR`、`--add-dir DIR`（可重复；同样校验 allowed_roots 与存在性）、`--clear-add-dirs`、`--dry-run`、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`、`--resume SESSION_ID`（`--write` 默认禁用，不要使用）
 - `resume`：同上选项 + `<session_id>` 与消息
 - `show`：`<session_id>`（支持唯一前缀）、`--text`、`--json`、`--paths`
 - `list`：`--limit N`、`--json`、`--full`、`--caller`、`--status success|failed`
@@ -101,6 +118,10 @@ else:
   "只读对比算例设置与求解器源码对应项，给文件:行号证据。"
 ```
 
+## 宿主环境适配（Codex 沙箱等）
+
+在 Codex 的受限沙箱中，Worker 可能因网络访问限制或生产审计目录写入限制而失败：实测 `doctor` 探针在受限沙箱里报 `ECONNREFUSED` 且耗时很长，而在获准的沙箱外环境约 4 秒即 PASS。调用前先确认当前宿主权限；必要时通过宿主提供的审批机制申请沙箱外执行权限。遇到 `ECONNREFUSED`、耗时异常长或审计目录权限错误时，优先检查执行环境（网络/沙箱/权限），不要在相同条件下反复重试。
+
 ## 任务说明必须包含：目录结构与范围
 
 Worker 看不到你的对话上下文，也不知道每个目录是什么。为避免查错算例、把旧副本/编译产物当成源码、或在多个同名文件里默认挑一个，主 Agent 写任务说明时必须用几行写清**目录结构、权威来源和范围**（不需要贴完整递归目录树，精简几行即可）：
@@ -117,7 +138,7 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - 只要存在同名文件/目录的多份副本（旧算例、备份、归档、编译产物、其他用户/其他项目目录），必须指明唯一权威路径和需要忽略的副本。
 - 主 Agent 自己不确定目录结构时，先做一次廉价只读查看（如 `ls`、`find -maxdepth 2` 或小范围 Glob）再派任务，不要把"先帮我摸清整个目录结构"当大范围盲扫丢给 Worker。
 - 要求 Worker 在报告中写明实际使用的目录/文件路径；若实际目录结构与说明不符、目标文件不存在或发现多个候选，必须明确报告，不要默认选一个。
-- 续聊如果切换到另一个算例/目录，必须显式传 `--cwd` / `--add-dir` 并在任务里说明，否则 Worker 仍会使用会话原来的原始目录和 `add_dirs`。
+- 续聊如果切换到另一个算例/目录，优先新建会话；如必须复用原会话，显式传 `--cwd` / `--add-dir` 并在任务里说明。注意：显式 `--cwd` 只影响本次调用、不改变 `original_cwd`（下次续聊仍回到会话最初目录）；历史 `add_dirs` 会被继承，必要时加 `--clear-add-dirs` 清除。
 
 ## 任务说明还应写清：背景、问题与验收口径
 
@@ -127,6 +148,38 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - 写明歧义处理方式：信息不足、路径不存在或发现多个候选文件时，停下来在结果里列出缺口和假设，不要扩大搜索范围或默默猜测；不得把假设写成事实。
 - 不要交出需要用户确认才能做的决定（如修改求解器/算例、启动计算、改变物理模型）；Worker 只出分析，修改由主 Agent 回到交互会话让用户确认。
 - 任务规模要匹配 `--timeout` / `--stall-timeout`：大日志/大仓库请拆小，用关键词或时间范围限定（先 Grep 定位再读局部），不要把 100 MB 日志整包丢给 Worker；超大任务可调大 `--timeout` 或拆分后并发/续聊。
+
+## 任务说明模板（可直接复用）
+
+```text
+任务目标：
+- 需要解决的具体问题
+
+目录与范围：
+- --cwd：
+- --add-dir：
+- 权威来源：
+- 明确忽略：
+
+背景与已知事实：
+- 项目约定、单位、变量含义、已排除的情况
+
+检查要求：
+- 具体文件、符号、调用链或检查判据
+- 禁止扩大检查范围
+
+交付要求：
+- 结论摘要
+- 关键证据（绝对路径:行号）
+- 已确认事实
+- 推断与依据
+- 尚未确认的问题
+- 建议主 Agent 复核的位置
+
+输出限制：
+- 中文，约 1500 字（简报/标准/深入三档见下）
+- 只读，不执行命令，不修改文件
+```
 
 ## 科研分析要求（CFD / OpenFOAM / hy2Foam）
 
@@ -147,6 +200,11 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
   4. 潜在问题
   5. 不确定性
   6. 建议由主 Agent 复核的内容
+- 汇报篇幅分三档（在任务说明中指定；默认“标准”）：
+  - 简报：300～500 字（参数定位、快速排查）
+  - 标准：1000～2000 字（源码分析、算例检查，默认）
+  - 深入：3000～5000 字（复杂调用链、多物理场分析）
+- 避免大段复制源码、重复任务背景和无关解释。
 
 ## 主 Agent 复核要求
 
@@ -154,7 +212,7 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - Worker 的输出是辅助分析证据。涉及求解器修改、物理模型判断、科研结论的关键内容，必须由主 Agent 独立复核（必要时自己打开文件核对）。
 - 复核 Worker 引用的路径是否来自权威目录/版本（而不是旧副本、编译产物或其他算例）。
 - 不得将 Worker 的未经验证推断当作已证实事实；保留 Worker 的不确定性声明与限制说明，不要把推断改写成确定结论。
-- 同一主题/算例的追问优先 `resume <session_id>` 复用上下文（省 token）；新主题/算例用新会话。`resume` 会继承会话原目录、`add_dirs` 与历史上下文，换目标目录/算例要显式传 `--cwd`/`--add-dir`。
+- 同一主题/算例的追问优先 `resume <session_id>` 复用上下文（省 token）；新主题/算例优先新建会话，避免历史上下文与新目录混用。`resume` 默认继承会话最初工作目录（`original_cwd`）、历史 `add_dirs` 与上下文。显式 `--cwd` 只对本次调用生效，不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会重新校验并持久化更新会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同时用）。
 - Worker 失败或部分完成时，主 Agent 必须如实说明；可用 `claude-worker show <session_id> --text` / `list --status failed` 查看已有记录，必要时拆小任务重试或在该会话上续聊。
 - Worker 不能再派 Worker（只读工具集里没有 Bash / Agent 工具）；需要进一步并行时由主 Agent 拆分任务，并给每个 Worker 互不重叠的范围与目录。
 
@@ -167,6 +225,19 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - 每个 Worker 应有清晰的检查范围和输出目标，并在任务说明里写明各自的目录结构/文件范围（见“任务说明必须包含：目录结构与范围”），避免多个 Worker 重复读同一批文件或把不同算例搞混；结果中注明归属。
 - 适当复用现有 `session_id` 续聊，避免重复分析和上下文浪费。
 - 同一 `session_id` 同时只能有一个 `resume`。
+
+## 科研并行分析示例
+
+例如检查 hy2Foam 与多孔介质耦合中的壁面能量守恒，可按模块分工并行：
+
+| 执行者 | 职责 |
+|---|---|
+| Worker A | 气相求解器能量方程、壁面热流定义及符号 |
+| Worker B | 多孔介质内部能量方程、边界条件及热流定义 |
+| Worker C | 耦合脚本的数据传递、单位换算、面积加权及松弛 |
+| 主 Agent | 统一物理约定，交叉验证证据，判断守恒性并决定修改方案 |
+
+要求各 Worker 独立报告：变量的精确定义及单位；正负号与法向方向约定；离散位置及面积加权方式；输入、输出和调用链；可直接复核的文件路径与行号；尚未验证的假设。
 
 ## 项目指令继承（事实说明）
 
@@ -188,8 +259,23 @@ Worker 的模型由 Claude Code 的配置决定（本机为外部模型服务，
 - 必须通过 wrapper 调用，不要绕过它直接调用 `claude -p`（wrapper 负责工具限制、超时、锁、审计与敏感路径防护）。
 - 默认只读工具集只有 `Glob`、`Grep`、`Read`，没有 `Bash`、`Edit`、`Write`、`WebFetch`：不能运行/编译求解器、不能联网，也不能再派 Worker；运行时行为只能基于源码/日志分析并注明局限，若只有编译产物而无源码应明确说明无法证实。
 - `--caller` 填主 Agent 名称或任务标识（如 `codex`、`claude-code`），便于 `list --caller` 审计。
-- `resume` 默认恢复会话的原始工作目录和 `add_dirs`；显式 `--cwd` / `--add-dir` 会重新校验 `allowed_roots` 并以新值更新会话记录。
+- `resume` 默认恢复会话的 `original_cwd` 与历史 `add_dirs`；显式 `--cwd` 只对本次调用生效且不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会校验并持久化更新会话元数据；`--clear-add-dirs` 清除继承的 `add_dirs`（不能与 `--add-dir` 同用）。切换独立算例/目录优先新建会话。
 - 优先使用最小 `--cwd` 加 `--add-dir` 组合多个目录，不要用很宽的祖先目录当 `--cwd`。
 - 工具执行期间（已发出 `tool_use`、等待 `tool_result`，如大日志 Grep / 慢 Read）静默不会触发 `STALL_TIMEOUT`；模型自身长时间无输出仍受 `stall_timeout_s` 限制；整次调用始终受 `total_timeout_s` 限制。超大日志任务请适当调大 `--timeout`。
 - 需要更多细节时用 `claude-worker show <session_id> --text`，不要让 Worker 重复叙述。
 - 把 Worker 的最终汇报整理后汇报给用户，不要直接倾倒原始 JSON（除非用户要求）。
+
+## 失败与错误处理
+
+| 错误/现象 | 建议处理 |
+|---|---|
+| `CWD_NOT_ALLOWED` | 检查 `--cwd` / `--add-dir` 路径与 allowed_roots |
+| `WRITE_DISABLED` | 修改类任务不能委派，由主 Agent 在交互会话处理 |
+| `SESSION_BUSY` | 等待现有续聊完成，或另开新会话 |
+| `STALL_TIMEOUT` | 检查任务规模/模型响应；拆小任务或调大 `--stall-timeout` / `--timeout` |
+| `TOTAL_TIMEOUT` | 拆小任务或调大 `--timeout`，并确保宿主命令超时更大 |
+| `MODEL_ERROR` | 查看 `error` 与模型服务状态，必要时隔一段时间重试一次 |
+| `AUDIT_ERROR` | 检查状态/审计目录权限与是否被篡改（不要绕过） |
+| `ECONNREFUSED` / 耗时异常长 | 优先检查宿主沙箱/网络权限（见“宿主环境适配”） |
+
+避免无限重试；保留失败调用的 `session_id` 和 `call_id`，用 `claude-worker show <session_id> --text` 与 `claude-worker list --status failed` 排查。

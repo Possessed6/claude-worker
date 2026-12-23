@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.2 — 2026-12-23
+- From Codex end-to-end skill acceptance: SKILL.md gains host-sandbox guidance
+  (Codex restricted sandbox ECONNREFUSED), delegation decision table + proactive
+  delegation rule, output length tiers (brief/standard/deep), reusable task template,
+  failure-handling table, parallel research workflow example; clarified resume cwd
+  semantics (explicit --cwd is per-call and does not change original_cwd; explicit
+  --add-dir persists; use new sessions for different cases); doc wording `.env`/`.env.*`.
+- Wrapper: `--dry-run` preflight (no model request/audit/state creation),
+  `--clear-add-dirs` (cannot combine with --add-dir), `show --text` prints add_dirs,
+  `list` default compresses task summary to one line; payload adds `dry_run`.
+- Tests: 48 offline tests (new: dry-run, clear-add-dirs, single-line list/show add_dirs).
+
 ## v1.2.1 后续更新（版本号未 bump）— 2026-12-23
 - `--add-dir DIR`（可重复）：跨目录只读，realpath + allowed_roots 校验，去重/忽略 cwd；
   转发到 Claude CLI（命令行末尾以单次 `--add-dir dir1 dir2...` 传递）；
