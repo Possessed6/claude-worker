@@ -736,7 +736,9 @@ class TestCallIntegration(Base):
         ):
             r = self.run_cw(args)
             self.assertEqual(r.returncode, 2, args)
-            self.assertEqual(self.parse(r)["error_code"], code)
+            ed = self.parse(r)
+            self.assertEqual(ed["error_code"], code)
+            self.assertTrue(ed.get("dry_run"))
         self.assertEqual(self.fake_entries(), [])
 
     def test_clear_add_dirs_and_combine(self):

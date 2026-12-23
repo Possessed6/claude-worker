@@ -2515,9 +2515,9 @@ def load_task(args):
     return task
 
 
-def _emit_error_json(e):
+def _emit_error_json(e, dry_run=False):
     payload = make_payload(error=e.message, error_code=e.code, exit_code=e.exit_code,
-                           is_error=True)
+                           is_error=True, dry_run=bool(dry_run))
     print(json.dumps(payload, ensure_ascii=False))
 
 
@@ -2536,7 +2536,7 @@ def main(argv=None):
         args, extras = parser.parse_known_args(argv)
     except WorkerError as e:
         if raw_cmd in ("run", "resume"):
-            _emit_error_json(e)
+            _emit_error_json(e, dry_run="--dry-run" in argv)
         else:
             print(f"claude-worker: {e.message}", file=sys.stderr)
         return e.exit_code
@@ -2557,7 +2557,7 @@ def main(argv=None):
         else:
             e = WorkerError("INVALID_ARGS", "unrecognized arguments: " + " ".join(extras))
             if args.cmd in ("run", "resume"):
-                _emit_error_json(e)
+                _emit_error_json(e, dry_run=bool(getattr(args, "dry_run", False)))
             else:
                 print(f"claude-worker: {e.message}", file=sys.stderr)
             return e.exit_code
@@ -2581,7 +2581,7 @@ def main(argv=None):
             return do_call(args, cfg, task, resume_sid=args.session_id)
     except WorkerError as e:
         if args.cmd in ("run", "resume"):
-            _emit_error_json(e)
+            _emit_error_json(e, dry_run=bool(getattr(args, "dry_run", False)))
         else:
             if getattr(args, "json", False) and args.cmd in ("show", "list"):
                 print(json.dumps({"ok": False, "error": e.message, "error_code": e.code},
@@ -2592,7 +2592,7 @@ def main(argv=None):
     except Exception as e:
         e2 = WorkerError("INTERNAL_ERROR", f"{type(e).__name__}: {e}")
         if args.cmd in ("run", "resume"):
-            _emit_error_json(e2)
+            _emit_error_json(e2, dry_run=bool(getattr(args, "dry_run", False)))
         else:
             print(f"claude-worker: internal error: {e2.message}", file=sys.stderr)
         return e2.exit_code
