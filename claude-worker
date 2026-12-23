@@ -7213,7 +7213,9 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
             backlog = run_pass()
             drain_rounds += 1
             drain_bytes += max(0, int(out.get("bytes_processed", 0)) - before_bytes)
-            if int(out.get("lines_processed", 0)) == before_lines and backlog > 0:
+            if (int(out.get("lines_processed", 0)) == before_lines
+                    and int(out.get("bytes_processed", 0)) == before_bytes
+                    and backlog > 0):
                 drain_incomplete = True
                 break
         _monitor_recompute_source_views(state)
