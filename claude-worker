@@ -30,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))

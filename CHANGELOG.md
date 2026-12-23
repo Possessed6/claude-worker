@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2.5 — 2026-12-24
+- Stability fixes from v1.2.4 acceptance:
+  - Unicode JSONL audit compatibility: all audit readers (`calls.jsonl`, events,
+    historical cwd recovery, show/list) now iterate physical lines (LF/CRLF/CR) via a
+    shared helper instead of `str.splitlines()`, so U+2028/U+2029/U+0085 inside task,
+    caller, result, or path strings no longer split records or silently drop them.
+  - Reliable call/result association: new event lines include a compatible
+    `_claude_worker_call_id` field; `show` matches calls to results by call_id and keeps
+    `results` plus new optional `call_results` / `unassigned_results` fields. Missing
+    results are reported explicitly; damaged/truncated/partial/legacy records are only
+    aligned when verifiable (init boundaries, result_chars, is_error, cwd), never
+    unconditionally by array index; unassigned results are shown separately with an
+    attribution-uncertain note.
+  - Corrupt JSONL diagnostics: malformed/truncated/non-object lines are skipped while
+    valid records remain readable; stderr `audit warning` and JSON `diagnostics` report
+    file path, physical line number, and exception type without echoing raw line content;
+    `list`/`show` stdout stays a single valid JSON document.
+  - `doctor` no longer falls back to default config after an invalid config file:
+    config FAIL / overall FAIL / exit 1, probe explicitly `skipped: invalid config`,
+    no Claude CLI subprocess (including --version/--help/probe), and no state directory
+    creation/chmod/writes; independent checks (Python, Skill format/consistency, Codex
+    metadata) still run. Missing config file continues to use defaults and is reported
+    as `not found; using defaults`.
+- Tests: 67 offline tests (new: 6 audit Unicode/alignment/corruption/legacy tests and
+  4 doctor invalid-config probe/state tests).
+
 ## v1.2.4 — 2026-12-23
 - Stability fixes from v1.2.3 acceptance:
   - Shared side-effect-free state inspection (`inspect_state_layout` / `inspect_state_tree`):
