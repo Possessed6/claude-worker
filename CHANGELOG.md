@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.1 后续更新（版本号未 bump）— 2026-12-23
+- `--add-dir DIR`（可重复）：跨目录只读，realpath + allowed_roots 校验，去重/忽略 cwd；
+  写入 payload/calls.jsonl/sessions meta/HTML；resume 自动恢复并重新校验，显式覆盖；
+  guard 仍拦截 deny_paths/deny_name_globs；REQUIRED_CLI_FLAGS 加入 `--add-dir`。
+- 同步阻塞说明（SKILL/README：最坏 queue+total，宿主超时要留余量 / 后台轮询 / INTERRUPTED 排查）；
+  Linux 子进程设置 `PR_SET_PDEATHSIG=SIGTERM`（非 Linux 优雅降级），wrapper 被 SIGKILL 后子进程退出。
+- 工具执行期 stall 豁免：`tool_use.id` 进入 pending 集合，`tool_result` 后移除（缺 id 清空兜底），
+  pending 非空不触发 STALL_TIMEOUT，仍受 total_timeout_s 约束。
+- SKILL/README 文档补强：目录结构/权威来源/忽略项模板、背景与验收口径、大文件阅读纪律、
+  歧义/证据边界、会话复用、Worker 能力边界、疑似凭据只报位置、`--caller` 审计说明。
+- 验收补丁：`test_sigkill_parent_kills_child` 仅 Linux 运行；损坏的 session meta `add_dirs`
+  （非 list）fail-closed 报 AUDIT_ERROR。离线测试：45 项。
+
 ## v1.2.1 — 2026-12-23
 - Acceptance fixes: `__guard` now fail-closed when Glob/Grep path and cwd are both
   missing; non-JSON stdout noise no longer resets the stall progress timer;

@@ -704,6 +704,13 @@ class TestCallIntegration(Base):
         r = self.run_cw(["resume", sid, "ECHO:five"])
         self.assertEqual(self.parse(r)["error_code"], "INVALID_CWD")
         self.assertEqual(len(self.fake_entries()), before)
+        # corrupted add_dirs type in session metadata fails closed
+        meta["add_dirs"] = "not-a-list"
+        meta_path.write_text(json.dumps(meta))
+        r = self.run_cw(["resume", sid, "ECHO:six"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.parse(r)["error_code"], "AUDIT_ERROR")
+        self.assertEqual(len(self.fake_entries()), before)
 
     def test_slow_tool_not_stalled(self):
         r = self.run_cw(["run", "--cwd", str(self.dirA), "--stall-timeout", "0.5",
@@ -724,6 +731,7 @@ class TestCallIntegration(Base):
         self.assertEqual(d["timeout"], "total")
         self.assert_pid_dead(self.fake_entries()[0]["pid"])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PDEATHSIG is Linux-only")
     def test_sigkill_parent_kills_child(self):
         p = self.popen_cw(["run", "--cwd", str(self.dirA), "MODE_SILENT:20"])
         deadline = time.time() + 4

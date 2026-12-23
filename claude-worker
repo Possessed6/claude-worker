@@ -1555,8 +1555,14 @@ def do_call(args, cfg, task, resume_sid=None):
         add_dirs = validate_add_dirs(explicit_add_dirs, cwd, cfg)
     elif resume_sid:
         meta = load_session_meta(resume_sid) or {}
-        saved_add_dirs = meta.get("add_dirs") or []
-        add_dirs = validate_add_dirs(saved_add_dirs, cwd, cfg) if isinstance(saved_add_dirs, list) and saved_add_dirs else []
+        saved_add_dirs = meta.get("add_dirs")
+        if saved_add_dirs is None:
+            saved_add_dirs = []
+        if not isinstance(saved_add_dirs, list):
+            raise WorkerError(
+                "AUDIT_ERROR",
+                f"session metadata add_dirs is corrupted (expected list): {resume_sid}")
+        add_dirs = validate_add_dirs(saved_add_dirs, cwd, cfg) if saved_add_dirs else []
     else:
         add_dirs = []
 
