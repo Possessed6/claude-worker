@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Keep this repository's working tree in sync with GitHub:
+# commit local edits, pull remote edits (rebase), push commits.
+# Safe to run from cron every minute; a lock prevents overlapping runs.
+set -uo pipefail
+
+# cron gives a minimal environment
+export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export HOME="${HOME:-/root}"
+
+# Optional local environment (proxy settings, etc.); never tracked in git.
+if [ -f "$HOME/.config/claude-worker/sync.env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$HOME/.config/claude-worker/sync.env"
+  set +a
+fi
+
+SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+REPO_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+LOG_FILE="${CLAUDE_WORKER_SYNC_LOG:-$HOME/.local/state/claude-worker/sync.log}"
+mkdir -p "$(dirname "$LOG_FILE")"
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG_FILE"; }
+
+throttled_net_error() {
+  local now last
+  now=$(date +%s)
+  last=$(stat -c %Y "$REPO_DIR/.sync.errtime" 2>/dev/null || echo 0)
+  if [ $((now - last)) -gt 600 ]; then
+    log "ERROR: $*"
+    touch "$REPO_DIR/.sync.errtime" 2>/dev/null || true
+  fi
+}
+
+cd "$REPO_DIR" 2>/dev/null || { log "ERROR: cannot cd to $REPO_DIR"; exit 1; }
+exec 9>"$REPO_DIR/.sync.lock" || exit 1
+if ! flock -n 9; then exit 0; fi   # another sync is running
+
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
+
+# Commit local modifications (if any)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+  git add -A >/dev/null 2>&1
+  if git commit -m "sync: $(date '+%F %T')" >/dev/null 2>&1; then
+    log "committed local changes on $BRANCH"
+  else
+    log "ERROR: git commit failed"
+    exit 1
+  fi
+fi
+
+# Pull remote changes (rebase local commits on top). Skip if remote branch
+# does not exist yet (empty repository / first push).
+git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1
+LS_RC=$?
+if [ "$LS_RC" -eq 0 ]; then
+  if ! git fetch origin "$BRANCH" --quiet >/dev/null 2>&1; then
+    throttled_net_error "git fetch failed (network/auth?)"
+    exit 1
+  fi
+  rm -f "$REPO_DIR/.sync.errtime" 2>/dev/null || true
+  OLD_HEAD="$(git rev-parse HEAD 2>/dev/null || echo '')"
+  if ! git pull --quiet --rebase origin "$BRANCH" >/dev/null 2>&1; then
+    git rebase --abort >/dev/null 2>&1 || true
+    log "ERROR: pull --rebase failed on $BRANCH (conflict?); resolve manually"
+    exit 1
+  fi
+  NEW_HEAD="$(git rev-parse HEAD 2>/dev/null || echo '')"
+  if [ "$OLD_HEAD" != "$NEW_HEAD" ]; then
+    log "updated working tree from origin/$BRANCH"
+  fi
+elif [ "$LS_RC" -ne 2 ]; then
+  throttled_net_error "git ls-remote failed (network/auth?)"
+  exit 1
+fi
+
+# Push local commits if ahead of origin (or if the remote branch doesn't exist yet)
+if [ "$LS_RC" -eq 0 ]; then
+  AHEAD="$(git log "origin/$BRANCH..HEAD" --oneline 2>/dev/null | head -1)"
+  [ -z "$AHEAD" ] && exit 0
+fi
+if git push --quiet origin "$BRANCH" >/dev/null 2>&1; then
+  log "pushed to origin/$BRANCH"
+else
+  throttled_net_error "git push failed (network/auth?)"
+  exit 1
+fi
+exit 0

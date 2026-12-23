@@ -1,0 +1,39 @@
+# claude-worker configuration example.
+# Copy to ~/.config/claude-worker/config.toml and edit.
+# Flat "key = value" TOML subset (strings in double quotes, ints, bools, arrays).
+
+# 0 = no global limit (run as many as callers request, in parallel).
+# Set to N > 0 to allow at most N concurrent workers; extra calls wait in FIFO.
+max_concurrent = 0
+queue_timeout_s = 3600
+
+# Working directories a worker may run in (realpath prefix check). "~" = your home.
+# Add more absolute paths as needed, e.g. ["~", "/data/projects"].
+allowed_roots = ["~"]
+
+total_timeout_s = 1800
+stall_timeout_s = 600
+
+# Writable mode is off by default. When enabled, `--write` gives file-edit tools
+# (Read/Edit/Write/Grep/Glob, acceptEdits) and takes a per-cwd writer lock.
+# Shell (Bash) is never exposed.
+allow_write = false
+max_depth = 3
+
+# Empty = auto-detect newest VS Code extension binary / PATH "claude";
+# otherwise absolute path to the Claude Code executable.
+binary = ""
+default_model = ""
+default_effort = ""
+
+# Retention / log caps (MiB)
+events_total_cap_mb = 1024
+transcripts_total_cap_mb = 256
+calls_index_cap_mb = 8
+session_events_cap_mb = 50
+transcript_max_mb = 4
+
+# Per-string truncation (characters / KiB)
+event_str_max_chars = 16384
+event_line_max_kb = 64
+transcript_tool_result_max_kb = 32

@@ -1,0 +1,11 @@
+# local-only configuration and credentials
+config.local.toml
+sync.env
+.git-credentials
+
+# runtime state
+.sync.lock
+.sync.errtime
+__pycache__/
+*.pyc
+.DS_Store
