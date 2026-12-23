@@ -422,32 +422,170 @@ def load_config(config_path=None):
 
 # ---------------------------------------------------------------- dirs / permissions
 
-def ensure_dirs():
-    old = os.umask(0o077)
-    try:
-        subs = ("", "events", "transcripts", "slots", "locks", "sessions")
-        uid = os.getuid()
-        for sub in subs:
-            p = STATE_DIR / sub
+REQUIRED_STATE_DIRS = ("events", "transcripts", "slots", "locks", "sessions")
+FIXED_STATE_FILES = ("calls.jsonl", "calls.jsonl.1")
+
+
+def _state_item(severity, code, path, message):
+    return {"severity": severity, "code": code, "path": str(path), "message": message}
+
+
+def inspect_state_layout():
+    """Side-effect-free check of STATE_DIR plus required dirs/fixed files."""
+    errors = []
+    warnings = []
+    uid = os.getuid()
+    root_usable = False
+    root_exists = False
+    for sub in ("",) + REQUIRED_STATE_DIRS:
+        p = STATE_DIR / sub if sub else STATE_DIR
+        try:
+            st = os.lstat(str(p))
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            errors.append(_state_item("error", "stat_error", p,
+                                      f"cannot stat state path {p}: {e}"))
+            continue
+        if not sub:
+            root_exists = True
+        if stat.S_ISLNK(st.st_mode):
+            errors.append(_state_item("error", "symlink", p,
+                                      f"refusing symlinked state directory: {p}"))
+            continue
+        if st.st_uid != uid:
+            errors.append(_state_item("error", "not_owned", p,
+                                      f"state path not owned by current user: {p}"))
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            errors.append(_state_item("error", "not_directory", p,
+                                      f"state path is not a directory: {p}"))
+            continue
+        if not sub:
+            root_usable = True
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            warnings.append(_state_item("warning", "permissions_too_open", p,
+                                        f"directory mode {oct(mode)} too open: {p}"))
+    if root_usable:
+        for name in FIXED_STATE_FILES:
+            p = STATE_DIR / name
             try:
                 st = os.lstat(str(p))
             except FileNotFoundError:
                 continue
             except OSError as e:
-                raise WorkerError("AUDIT_ERROR", f"cannot stat state path {p}: {e}")
+                errors.append(_state_item("error", "stat_error", p,
+                                          f"cannot stat state path {p}: {e}"))
+                continue
             if stat.S_ISLNK(st.st_mode):
-                raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {p}")
-            if st.st_uid != uid:
-                raise WorkerError("AUDIT_ERROR", f"state path not owned by current user: {p}")
-            if not stat.S_ISDIR(st.st_mode):
-                raise WorkerError("AUDIT_ERROR", f"state path is not a directory: {p}")
-        for sub in subs:
-            p = STATE_DIR / sub
-            p.mkdir(parents=True, exist_ok=True)
+                errors.append(_state_item("error", "symlink", p,
+                                          f"refusing symlinked state file: {p}"))
+            elif st.st_uid != uid:
+                errors.append(_state_item("error", "not_owned", p,
+                                          f"state file not owned by current user: {p}"))
+            elif not stat.S_ISREG(st.st_mode):
+                errors.append(_state_item("error", "not_regular_file", p,
+                                          f"state path is not a regular file: {p}"))
+            else:
+                mode = stat.S_IMODE(st.st_mode)
+                if mode & 0o077:
+                    warnings.append(_state_item("warning", "permissions_too_open", p,
+                                                f"file mode {oct(mode)} too open: {p}"))
+    return {"errors": errors, "warnings": warnings, "exists": root_exists}
+
+
+def inspect_state_tree():
+    """Side-effect-free structured inspection of the whole existing state tree."""
+    errors = []
+    warnings = []
+    uid = os.getuid()
+    try:
+        st_root = os.lstat(str(STATE_DIR))
+    except FileNotFoundError:
+        return {"errors": errors, "warnings": warnings, "exists": False}
+    except OSError as e:
+        errors.append(_state_item("error", "stat_error", STATE_DIR,
+                                  f"cannot stat state directory {STATE_DIR}: {e}"))
+        return {"errors": errors, "warnings": warnings, "exists": True}
+    if stat.S_ISLNK(st_root.st_mode):
+        errors.append(_state_item("error", "symlink", STATE_DIR,
+                                  f"refusing symlinked state directory: {STATE_DIR}"))
+        return {"errors": errors, "warnings": warnings, "exists": True}
+    if st_root.st_uid != uid:
+        errors.append(_state_item("error", "not_owned", STATE_DIR,
+                                  f"state directory not owned by current user: {STATE_DIR}"))
+        return {"errors": errors, "warnings": warnings, "exists": True}
+    if not stat.S_ISDIR(st_root.st_mode):
+        errors.append(_state_item("error", "not_directory", STATE_DIR,
+                                  f"state path is not a directory: {STATE_DIR}"))
+        return {"errors": errors, "warnings": warnings, "exists": True}
+    root_mode = stat.S_IMODE(st_root.st_mode)
+    if root_mode & 0o077:
+        warnings.append(_state_item("warning", "permissions_too_open", STATE_DIR,
+                                    f"directory mode {oct(root_mode)} too open: {STATE_DIR}"))
+    stack = [str(STATE_DIR)]
+    seen = {(st_root.st_dev, st_root.st_ino)}
+    while stack:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError as e:
+            errors.append(_state_item("error", "read_error", d,
+                                      f"cannot read state directory {d}: {e}"))
+            continue
+        for ent in entries:
+            p = ent.path
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                errors.append(_state_item("error", "stat_error", p, f"cannot stat {p}: {e}"))
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(_state_item("error", "symlink", p,
+                                          f"symlink in state dir: {p}"))
+            elif st.st_uid != uid:
+                errors.append(_state_item("error", "not_owned", p,
+                                          f"not owned by user: {p}"))
+            elif stat.S_ISDIR(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if mode & 0o077:
+                    warnings.append(_state_item("warning", "permissions_too_open", p,
+                                                f"directory mode {oct(mode)} too open: {p}"))
+                key = (st.st_dev, st.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    stack.append(p)
+            elif stat.S_ISREG(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if mode & 0o077:
+                    warnings.append(_state_item("warning", "permissions_too_open", p,
+                                                f"file mode {oct(mode)} too open: {p}"))
+            else:
+                errors.append(_state_item("error", "unexpected_file_type", p,
+                                          f"unexpected file type in state dir: {p}"))
+    return {"errors": errors, "warnings": warnings, "exists": True}
+
+
+def ensure_dirs():
+    old = os.umask(0o077)
+    try:
+        layout = inspect_state_layout()
+        if layout["errors"]:
+            raise WorkerError("AUDIT_ERROR", layout["errors"][0]["message"])
+        for sub in ("",) + REQUIRED_STATE_DIRS:
+            p = STATE_DIR / sub if sub else STATE_DIR
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise WorkerError("AUDIT_ERROR", f"cannot create state directory {p}: {e}")
             try:
                 os.chmod(p, 0o700)
             except OSError:
                 pass
+        layout = inspect_state_layout()
+        if layout["errors"]:
+            raise WorkerError("AUDIT_ERROR", layout["errors"][0]["message"])
     finally:
         os.umask(old)
 
@@ -510,46 +648,21 @@ def harden_state_tree():
 
 
 def check_state_permissions():
-    problems = []
-    if not STATE_DIR.exists():
+    try:
+        os.lstat(str(STATE_DIR))
+    except FileNotFoundError:
         return ["state directory does not exist"]
-    uid = os.getuid()
-    for dirpath, dirnames, filenames in os.walk(str(STATE_DIR), followlinks=False):
-        for name in list(dirnames):
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.lstat(p)
-            except OSError as e:
-                problems.append(f"cannot stat {p}: {e}")
-                dirnames.remove(name)
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                problems.append(f"symlink directory in state dir: {p}")
-                dirnames.remove(name)
-            elif st.st_uid != uid:
-                problems.append(f"not owned by user: {p}")
-        st = os.lstat(dirpath)
-        if stat.S_ISDIR(st.st_mode):
-            if st.st_uid != uid:
-                problems.append(f"not owned by user: {dirpath}")
-            if stat.S_IMODE(st.st_mode) & 0o077:
-                problems.append(f"directory mode {oct(stat.S_IMODE(st.st_mode))} too open: {dirpath}")
-        for name in filenames:
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.lstat(p)
-            except OSError as e:
-                problems.append(f"cannot stat {p}: {e}")
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                problems.append(f"symlink in state dir: {p}")
-            elif stat.S_ISREG(st.st_mode):
-                if st.st_uid != uid:
-                    problems.append(f"not owned by user: {p}")
-                if stat.S_IMODE(st.st_mode) & 0o077:
-                    problems.append(f"file mode {oct(stat.S_IMODE(st.st_mode))} too open: {p}")
-            else:
-                problems.append(f"unexpected file type in state dir: {p}")
+    except OSError as e:
+        return [f"cannot stat state directory {STATE_DIR}: {e}"]
+    layout = inspect_state_layout()
+    tree = inspect_state_tree()
+    problems = []
+    seen = set()
+    for item in layout["errors"] + tree["errors"] + layout["warnings"] + tree["warnings"]:
+        msg = item["message"]
+        if msg not in seen:
+            seen.add(msg)
+            problems.append(msg)
     return problems
 
 
@@ -643,13 +756,17 @@ def validate_add_dirs(add_dirs, cwd, cfg, drop_cwd=True):
 def _validate_cli_number(value, name, allow_zero=False):
     if type(value) not in (int, float):
         raise WorkerError("INVALID_ARGS", f"{name} must be a number, got {value!r}")
-    if not math.isfinite(float(value)):
+    try:
+        fv = float(value)
+    except (OverflowError, ValueError):
+        raise WorkerError("INVALID_ARGS", f"{name} must be finite, got {value!r}")
+    if not math.isfinite(fv):
         raise WorkerError("INVALID_ARGS", f"{name} must be finite, got {value!r}")
     if allow_zero:
-        if value < 0:
+        if fv < 0:
             raise WorkerError("INVALID_ARGS", f"{name} must be >= 0, got {value!r}")
     else:
-        if value <= 0:
+        if fv <= 0:
             raise WorkerError("INVALID_ARGS", f"{name} must be > 0, got {value!r}")
 
 
@@ -762,7 +879,7 @@ def build_guard_settings(cfg):
             }]
         },
     }
-    return json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
+    return dumps_json(settings, ensure_ascii=False, separators=(",", ":"))
 
 
 def cmd_guard():
@@ -823,7 +940,7 @@ def cmd_guard():
                 "permissionDecisionReason": f"claude-worker guard: {reason}",
             }
         }
-        print(json.dumps(out, ensure_ascii=False))
+        print(dumps_json(out, ensure_ascii=False))
     return 0
 
 
@@ -867,7 +984,7 @@ def _try_flock(path, holder=None, code="SESSION_BUSY", what=None):
     if holder is not None:
         f.seek(0)
         f.truncate()
-        f.write(json.dumps(holder, ensure_ascii=False))
+        f.write(dumps_json(holder, ensure_ascii=False))
         f.flush()
     return f
 
@@ -981,7 +1098,7 @@ def append_call_record(cfg, rec):
         try:
             _rotate_calls_index_unlocked(cfg)
             idx = STATE_DIR / "calls.jsonl"
-            data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+            data = (dumps_json(rec, ensure_ascii=False) + "\n").encode("utf-8")
             fd = os.open(str(idx), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 os.write(fd, data)
@@ -1160,7 +1277,7 @@ def format_usage(usage):
         parts.append(f"思考={details.get('thinking_tokens')}")
     if usage.get("service_tier") is not None:
         parts.append(f"服务档={usage.get('service_tier')}")
-    return " ".join(parts) if parts else json.dumps(usage, ensure_ascii=False)
+    return " ".join(parts) if parts else dumps_json(usage, ensure_ascii=False)
 
 
 def strip_thinking(obj, keep=False):
@@ -1186,16 +1303,16 @@ def prepare_event_line(msg, cfg):
     obj = strip_thinking(msg, keep_think)
     obj = redact_obj(obj)
     obj = truncate_obj(obj, int(cfg.get("event_str_max_chars", 16384)))
-    line = json.dumps(obj, ensure_ascii=False)
+    line = dumps_json(obj, ensure_ascii=False)
     line_max = int(cfg.get("event_line_max_kb", 64)) * 1024
     if len(line.encode("utf-8")) > line_max:
         synth = {
             "type": "event_truncated",
             "original_type": msg.get("type") if isinstance(msg, dict) else None,
-            "original_bytes": len(json.dumps(msg, ensure_ascii=False).encode("utf-8")),
+            "original_bytes": len(dumps_json(msg, ensure_ascii=False).encode("utf-8")),
             "preview": line[:2000],
         }
-        line = json.dumps(redact_obj(synth), ensure_ascii=False)
+        line = dumps_json(redact_obj(synth), ensure_ascii=False)
     return line
 
 
@@ -1248,7 +1365,7 @@ class EventWriter:
         if self.size + b > self.cap:
             self.stopped = True
             self.truncated = True
-            marker = json.dumps({
+            marker = dumps_json({
                 "type": "event_log_truncated",
                 "cap_bytes": int(self.cap),
                 "call_id": self.call_id,
@@ -1315,7 +1432,7 @@ def extract_display(msg, cfg):
                     items.append({"kind": "thinking", "text": b.get("thinking") or b.get("text") or ""})
             elif bt == "tool_use":
                 items.append({"kind": "tool_use", "title": str(b.get("name", "tool")),
-                              "text": json.dumps(b.get("input", {}), ensure_ascii=False, indent=2)})
+                              "text": dumps_json(b.get("input", {}), ensure_ascii=False, indent=2)})
         return items
     if t == "user":
         content = (msg.get("message") or {}).get("content")
@@ -1337,7 +1454,7 @@ def extract_display(msg, cfg):
                     elif c is None:
                         txt = ""
                     else:
-                        txt = json.dumps(c, ensure_ascii=False)
+                        txt = dumps_json(c, ensure_ascii=False)
                     items.append({"kind": "tool_result", "is_error": bool(b.get("is_error")), "text": txt})
                 elif bt == "text":
                     items.append({"kind": "text", "role": "user", "text": b.get("text", "")})
@@ -1350,7 +1467,7 @@ def extract_display(msg, cfg):
                     items.append({"kind": "text", "role": "assistant", "text": e})
         r = msg.get("result")
         if not isinstance(r, str):
-            r = json.dumps(r, ensure_ascii=False) if r is not None else ""
+            r = dumps_json(r, ensure_ascii=False) if r is not None else ""
         items.append({
             "kind": "result",
             "is_error": bool(msg.get("is_error")),
@@ -1667,27 +1784,20 @@ def do_call(args, cfg, task, resume_sid=None):
     caller = str(getattr(args, "caller", None) or os.environ.get("CLAUDE_WORKER_CALLER") or "unknown")
 
     if bool(getattr(args, "dry_run", False)):
-        try:
-            st_root = os.lstat(str(STATE_DIR))
-        except FileNotFoundError:
-            st_root = None
-        except OSError as e:
-            raise WorkerError("AUDIT_ERROR", f"cannot stat state directory {STATE_DIR}: {e}")
-        if st_root is None:
-            state_exists = False
-            state_problems = []
-        else:
-            if stat.S_ISLNK(st_root.st_mode):
-                raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {STATE_DIR}")
-            if st_root.st_uid != os.getuid():
-                raise WorkerError("AUDIT_ERROR", f"state directory not owned by current user: {STATE_DIR}")
-            if not stat.S_ISDIR(st_root.st_mode):
-                raise WorkerError("AUDIT_ERROR", f"state path is not a directory: {STATE_DIR}")
-            state_exists = True
-            state_problems = check_state_permissions()
-            fatal = [p for p in state_problems if "too open" not in p]
-            if fatal:
-                raise WorkerError("AUDIT_ERROR", "; ".join(fatal[:3]))
+        layout = inspect_state_layout()
+        if layout["errors"]:
+            raise WorkerError("AUDIT_ERROR", "; ".join(x["message"] for x in layout["errors"][:3]))
+        tree = inspect_state_tree()
+        if tree["errors"]:
+            raise WorkerError("AUDIT_ERROR", "; ".join(x["message"] for x in tree["errors"][:3]))
+        state_exists = bool(tree.get("exists"))
+        state_problems = []
+        seen = set()
+        for item in layout["warnings"] + tree["warnings"]:
+            msg = item["message"]
+            if msg not in seen:
+                seen.add(msg)
+                state_problems.append(msg)
         payload = make_payload(
             ok=True, is_error=False, result="", error=None, error_code=None,
             session_id=resume_sid, call_id=None, cwd=cwd, original_cwd=original_cwd,
@@ -1706,7 +1816,7 @@ def do_call(args, cfg, task, resume_sid=None):
             "path": str(STATE_DIR), "exists": state_exists,
             "permission_problems": state_problems[:5],
         }
-        print(json.dumps(payload, ensure_ascii=False))
+        print(dumps_json(payload, ensure_ascii=False))
         return 0
 
     ensure_dirs()
@@ -1837,7 +1947,7 @@ def do_call(args, cfg, task, resume_sid=None):
                         fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                         lf.seek(0)
                         lf.truncate()
-                        lf.write(json.dumps({"pid": os.getpid(), "caller": caller,
+                        lf.write(dumps_json({"pid": os.getpid(), "caller": caller,
                                              "task": truncate_text(redact_text(str(task)), 200),
                                              "call_id": call_id, "since": iso_now()},
                                             ensure_ascii=False))
@@ -1882,7 +1992,7 @@ def do_call(args, cfg, task, resume_sid=None):
                     num_turns = msg.get("num_turns")
                 is_error = bool(msg.get("is_error"))
             for it in extract_display(msg, cfg):
-                s = json.dumps(it, ensure_ascii=False)
+                s = dumps_json(it, ensure_ascii=False)
                 if display_chars[0] + len(s) > display_cap_chars:
                     display_truncated[0] = True
                     continue
@@ -1915,7 +2025,7 @@ def do_call(args, cfg, task, resume_sid=None):
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    event_writer.write(json.dumps({"type": "raw_stdout",
+                    event_writer.write(dumps_json({"type": "raw_stdout",
                                                    "text": truncate_text(redact_text(line), 4000)},
                                                   ensure_ascii=False), sid_hint=sid)
                     continue
@@ -2089,7 +2199,7 @@ def do_call(args, cfg, task, resume_sid=None):
 
         prune_storage(cfg, current_sid=effective_sid)
 
-        print(json.dumps(out_payload, ensure_ascii=False))
+        print(dumps_json(out_payload, ensure_ascii=False))
         return 0 if ok else (out_payload_exit(error_code) if error_code else 1)
 
     except Interrupted as ie:
@@ -2140,7 +2250,7 @@ def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
     except Exception:
         pass
     print(f"claude-worker: audit warning: {audit_msg}", file=sys.stderr)
-    print(json.dumps(payload, ensure_ascii=False))
+    print(dumps_json(payload, ensure_ascii=False))
     return 1
 
 
@@ -2219,7 +2329,7 @@ def cmd_show(args, cfg):
                 continue
             if isinstance(msg, dict) and msg.get("type") == "result":
                 r = msg.get("result")
-                results.append(r if isinstance(r, str) else json.dumps(r, ensure_ascii=False))
+                results.append(r if isinstance(r, str) else dumps_json(r, ensure_ascii=False))
     if args.json:
         out = {
             "session_id": sid,
@@ -2229,7 +2339,7 @@ def cmd_show(args, cfg):
             "events": str(ev_path) if ev_path.is_file() else None,
             "results": results,
         }
-        print(json.dumps(out, ensure_ascii=False))
+        print(dumps_json(out, ensure_ascii=False))
         return 0
     print(f"== 会话 {sid} ==")
     if meta:
@@ -2265,7 +2375,7 @@ def cmd_list(args, cfg):
     limit = max(1, int(args.limit))
     recs = recs[-limit:]
     if args.json:
-        print(json.dumps({"count": len(recs), "calls": recs}, ensure_ascii=False))
+        print(dumps_json({"count": len(recs), "calls": recs}, ensure_ascii=False))
         return 0
     if not recs:
         print("(no calls yet)")
@@ -2439,6 +2549,9 @@ def _probe(cfg, binary, timeout):
 
 
 def run_doctor(args):
+    timeout = getattr(args, "timeout", None)
+    _validate_cli_number(timeout, "--timeout", allow_zero=False)
+    timeout = float(timeout)
     checks = []
 
     def add(name, status, message):
@@ -2504,7 +2617,7 @@ def run_doctor(args):
     if args.no_probe:
         add("probe", "PASS" if binary else "WARN", "skipped (--no-probe)")
     elif binary:
-        probe_info = _probe(cfg, binary, args.timeout)
+        probe_info = _probe(cfg, binary, timeout)
         add("probe", probe_info["status"], probe_info["message"])
         if probe_info.get("model"):
             add("model", "PASS", str(probe_info.get("model")))
@@ -2520,7 +2633,7 @@ def run_doctor(args):
     if probe_info:
         result["probe"] = probe_info
     if args.json:
-        print(json.dumps(result, ensure_ascii=False))
+        print(dumps_json(result, ensure_ascii=False))
     else:
         print(f"claude-worker doctor (v{VERSION})")
         for c in checks:
@@ -2615,7 +2728,12 @@ def load_task(args):
 def _emit_error_json(e, dry_run=False):
     payload = make_payload(error=e.message, error_code=e.code, exit_code=e.exit_code,
                            is_error=True, dry_run=bool(dry_run))
-    print(json.dumps(payload, ensure_ascii=False))
+    print(dumps_json(payload))
+
+
+def _emit_simple_error_json(e):
+    print(dumps_json({"ok": False, "is_error": True, "error": e.message,
+                      "error_code": e.code, "exit_code": e.exit_code}))
 
 
 def main(argv=None):
@@ -2634,6 +2752,8 @@ def main(argv=None):
     except WorkerError as e:
         if raw_cmd in ("run", "resume"):
             _emit_error_json(e, dry_run="--dry-run" in argv)
+        elif raw_cmd == "doctor" and "--json" in argv:
+            _emit_simple_error_json(e)
         else:
             print(f"claude-worker: {e.message}", file=sys.stderr)
         return e.exit_code
@@ -2655,6 +2775,8 @@ def main(argv=None):
             e = WorkerError("INVALID_ARGS", "unrecognized arguments: " + " ".join(extras))
             if args.cmd in ("run", "resume"):
                 _emit_error_json(e, dry_run=bool(getattr(args, "dry_run", False)))
+            elif args.cmd == "doctor" and getattr(args, "json", False):
+                _emit_simple_error_json(e)
             else:
                 print(f"claude-worker: {e.message}", file=sys.stderr)
             return e.exit_code
@@ -2679,10 +2801,11 @@ def main(argv=None):
     except WorkerError as e:
         if args.cmd in ("run", "resume"):
             _emit_error_json(e, dry_run=bool(getattr(args, "dry_run", False)))
+        elif args.cmd == "doctor" and getattr(args, "json", False):
+            _emit_simple_error_json(e)
         else:
             if getattr(args, "json", False) and args.cmd in ("show", "list"):
-                print(json.dumps({"ok": False, "error": e.message, "error_code": e.code},
-                                 ensure_ascii=False))
+                print(dumps_json({"ok": False, "error": e.message, "error_code": e.code}))
             else:
                 print(f"claude-worker: {e.message}", file=sys.stderr)
         return e.exit_code
@@ -2690,6 +2813,10 @@ def main(argv=None):
         e2 = WorkerError("INTERNAL_ERROR", f"{type(e).__name__}: {e}")
         if args.cmd in ("run", "resume"):
             _emit_error_json(e2, dry_run=bool(getattr(args, "dry_run", False)))
+        elif args.cmd == "doctor" and getattr(args, "json", False):
+            _emit_simple_error_json(e2)
+        elif getattr(args, "json", False) and args.cmd in ("show", "list"):
+            print(dumps_json({"ok": False, "error": e2.message, "error_code": e2.code}))
         else:
             print(f"claude-worker: internal error: {e2.message}", file=sys.stderr)
         return e2.exit_code

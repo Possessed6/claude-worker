@@ -1103,10 +1103,9 @@ class TestCallIntegration(Base):
         self.assertNotIn("SECRET_THINKING_TEXT", Path(d2["transcript"]).read_text())
 
     def test_audit_warning_not_silent(self):
-        # make calls.jsonl dir read-only? instead create symlink so append fails? use
-        # calls.jsonl as a directory to force append failure.
+        # calls.lock as a directory forces the runtime audit append failure.
         self.state.mkdir(parents=True, exist_ok=True)
-        (self.state / "calls.jsonl").mkdir()
+        (self.state / "calls.lock").mkdir()
         r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"])
         d = self.parse(r)
         self.assertTrue(d["ok"])  # model task succeeded

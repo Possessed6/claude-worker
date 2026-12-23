@@ -20,10 +20,20 @@ def emit(obj):
 
 def main():
     argv = sys.argv[1:]
+    log = os.environ.get("FAKE_CLAUDE_LOG")
+
+    def log_startup(mode):
+        if log:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"pid": os.getpid(), "argv": argv, "mode": mode},
+                                   ensure_ascii=False) + "\n")
+
     if "--version" in argv:
+        log_startup("version")
         print("fake-claude 9.9.9")
         return 0
     if "--help" in argv:
+        log_startup("help")
         for f in REQUIRED:
             print(f"  {f}")
         return 0
@@ -64,7 +74,6 @@ def main():
             prompt = a
         i += 1
     prompt = prompt or ""
-    log = os.environ.get("FAKE_CLAUDE_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({
