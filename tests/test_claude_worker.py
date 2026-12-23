@@ -490,6 +490,42 @@ class TestUnitFunctions(Base):
         self.assertTrue((m.STATE_DIR / "calls.jsonl.1").exists())
         self.assertFalse(idx.exists())
 
+    def test_save_session_meta_refuses_contradictory_identity(self):
+        m = load_module(self.home, state=self.home / "st_meta_refuse")
+        st = m.STATE_DIR
+        (st / "sessions").mkdir(parents=True)
+        sid = "12121212-1111-2222-3333-444444444444"
+        other = "21212121-1111-2222-3333-444444444444"
+        mp = st / "sessions" / f"{sid}.json"
+        mp.write_text(json.dumps({
+            "session_id": other, "original_cwd": str(self.dirA),
+            "call_ids": ["x"]}), encoding="utf-8")
+        before = mp.read_bytes()
+        with self.assertRaises(m.WorkerError) as cm:
+            m.save_session_meta(sid, str(self.dirB), call_id="new")
+        self.assertEqual(cm.exception.code, "AUDIT_ERROR")
+        self.assertIn("refusing to overwrite", cm.exception.message)
+        self.assertEqual(mp.read_bytes(), before)
+
+    def test_event_writer_flock_failure_fails_closed(self):
+        st = self.home / "st_flock"
+        m = load_module(self.home, state=st)
+        sid = "78787878-1111-2222-3333-444444444444"
+        (st / "events").mkdir(parents=True)
+        evp = st / "events" / f"{sid}.jsonl"
+        original = b'{"type":"init","session_id":"' + sid.encode() + b'"}'
+        evp.write_bytes(original)
+        with mock.patch.object(m.fcntl, "flock",
+                               side_effect=OSError("simulated lock failure")):
+            w = m.EventWriter(dict(m.DEFAULT_CONFIG), sid=sid, call_id="cid")
+            w.write('{"type":"result","result":"x"}', sid_hint=sid)
+            self.assertIsNone(w.fh)
+            self.assertIn("cannot lock events file", w.last_error or "")
+            self.assertEqual(w.boundary_warnings, [])
+            self.assertEqual(evp.read_bytes(), original)
+            w.close()
+            self.assertEqual(evp.read_bytes(), original)
+
 
 class TestCallIntegration(Base):
     REQUIRED_KEYS = [
@@ -1426,6 +1462,62 @@ class TestCallIntegration(Base):
         self.assertTrue(d["ok"])  # model task succeeded
         self.assertFalse(d["audit_ok"])
         self.assertIn("calls.jsonl", d["audit_error"])
+
+    def test_session_meta_identity_contradiction(self):
+        st = self.home / "state_meta_bad"
+        (st / "events").mkdir(parents=True)
+        (st / "sessions").mkdir()
+        sid = "11111111-aaaa-bbbb-cccc-dddddddddddd"
+        other = "22222222-aaaa-bbbb-cccc-dddddddddddd"
+        evp = st / "events" / f"{sid}.jsonl"
+        evp.write_text(json.dumps({
+            "type": "system", "subtype": "init", "cwd": str(self.dirA),
+            "session_id": sid, "tools": []}) + "\n", encoding="utf-8")
+        mp = st / "sessions" / f"{sid}.json"
+        mp.write_text(json.dumps({
+            "session_id": other, "original_cwd": str(self.dirB),
+            "created": "x", "updated": "y", "call_ids": ["othercid"],
+            "add_dirs": [str(self.dirB)]}), encoding="utf-8")
+        meta_before = mp.read_bytes()
+        ev_before = evp.read_bytes()
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["resume", sid, "ECHO:shouldnotrun"], env_extra=env,
+                        cwd=self.dirA)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d = self.parse(r)
+        self.assertEqual(d["error_code"], "AUDIT_ERROR")
+        self.assertIn("session metadata", d["error"])
+        self.assertIn("session_id", d["error"])
+        self.assertEqual(self.fake_entries(), [])
+        self.assertEqual(mp.read_bytes(), meta_before)
+        self.assertEqual(evp.read_bytes(), ev_before)
+        self.assertFalse((st / "calls.jsonl").exists())
+        # explicit --cwd must not bypass identity validation
+        r2 = self.run_cw(["resume", sid, "--cwd", str(self.dirA), "ECHO:no"],
+                         env_extra=env, cwd=self.dirA)
+        self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+        self.assertEqual(self.parse(r2)["error_code"], "AUDIT_ERROR")
+        self.assertEqual(self.fake_entries(), [])
+        self.assertEqual(mp.read_bytes(), meta_before)
+        # show must not expose the contradictory metadata and must diagnose it
+        rs = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        sj = self.strict_json(rs.stdout)
+        self.assertIsNone(sj["meta"])
+        self.assertTrue(any(x["kind"] == "session_meta_invalid"
+                            and str(mp) in x["file"]
+                            for x in sj.get("diagnostics", [])))
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+        self.assertEqual(rt.returncode, 0, rt.stderr)
+        self.assertNotIn("原始工作目录:", rt.stdout)
+        self.assertIn("audit warning", rt.stderr)
+        # malformed metadata also fails closed and is not overwritten
+        mp.write_text("{not json", encoding="utf-8")
+        r3 = self.run_cw(["resume", sid, "ECHO:no2"], env_extra=env)
+        self.assertEqual(r3.returncode, 2, r3.stdout + r3.stderr)
+        self.assertEqual(self.parse(r3)["error_code"], "AUDIT_ERROR")
+        self.assertEqual(mp.read_text(encoding="utf-8"), "{not json")
+        self.assertEqual(self.fake_entries(), [])
 
 
 class TestListShow(Base):
