@@ -5410,67 +5410,140 @@ def _monitor_append_gap(state, source, kind, detail, **extra):
     return gap
 
 
+def _monitor_source_unit_for_match(text, m):
+    gd = m.groupdict() if hasattr(m, "groupdict") else {}
+    for key in ("rank", "proc", "processor", "pe", "source_unit", "stream"):
+        if key in gd and gd.get(key) is not None:
+            return f"{key}={gd[key]}"
+    prefix = text[:m.start()]
+    mr = list(re.finditer(r"(?i)\b(?:rank|proc|processor|pe)\s*[=:#]?\s*(\d+)", prefix))
+    if mr:
+        return f"rank{mr[-1].group(1)}"
+    tail = prefix[-32:]
+    mb = list(re.finditer(r"\[\s*(\d+)\s*\]", tail))
+    if mb:
+        return f"rank{mb[-1].group(1)}"
+    return None
+
+
 def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
-                          line_no, byte_offset, stream_line, raw_line, now):
-    out = {"recognized": False, "anomaly_events": [], "gap_events": []}
+                          line_no, byte_offset, stream_line, raw_line, now,
+                          evidence_path=None, line_end_offset=None,
+                          unterminated_tail=False, rules_generation=None):
+    out = {"recognized": False, "anomaly_events": [], "recovered_events": [],
+           "gap_events": []}
     text = raw_line.rstrip("\r\n")
     if not text.strip():
         return out
     snippet = truncate_text(redact_text(text), MONITOR_MAX_SNIPPET_CHARS)
-    gen = fs.get("generation", 0)
+    gen = int(fs.get("generation", 0))
+    ev_path = evidence_path or source
+    rules_gen = (int(rules_generation) if rules_generation is not None
+                 else int((compiled_rules or {}).get("_generation",
+                                                     state.get("rules_generation", 0)) or 0))
+    rules_version = (compiled_rules or {}).get("_version") if compiled_rules else None
     metric_nonfinite = [False]
-    anomaly_seen = [False]
+
+    if (fs.get("end_seen") and fs.get("end_generation") == gen
+            and fs.get("end_line") is not None and line_no > int(fs["end_line"])):
+        old_end_line = fs.get("end_line")
+        fs["end_seen"] = False
+        fs["end_line"] = None
+        fs["end_offset"] = None
+        fs["end_generation"] = None
+        fs["end_invalidated"] = True
+        fs["end_invalidations"] = int(fs.get("end_invalidations", 0)) + 1
+        state["end_invalidations"] = int(state.get("end_invalidations", 0)) + 1
+        state.setdefault("run_segments", []).append({
+            "started_at": _monitor_iso(now), "source": source, "generation": gen,
+            "reason": "content_after_end", "line": line_no,
+            "previous_end_line": old_end_line})
+        gap = _monitor_append_gap(
+            state, source, "content_after_end",
+            f"nonblank content at line {line_no} after end marker at line {old_end_line}; "
+            "old end marker invalidated (possible restart/continuation)",
+            line=line_no, offset=byte_offset, end_line=old_end_line,
+            generation=gen, evidence_path=ev_path)
+        out["gap_events"].append(gap)
 
     def rec_anomaly(kind, severity, message, key_extra=None, metric=None,
-                    value=None, value_raw=None, unit=None, rule=None, extra=None):
+                    value=None, value_raw=None, unit=None, rule=None, extra=None,
+                    source_unit=None, column=None, rule_generation=None,
+                    match_index=None):
+        ext = dict(extra or {})
+        if match_index is not None:
+            ext.setdefault("match_index", match_index)
+            ext.setdefault("line_end_offset", line_end_offset)
+        if unterminated_tail:
+            ext.setdefault("unterminated_tail", True)
         res = _monitor_record_anomaly(
             state, source, gen, line_no, byte_offset, stream_line, kind, severity,
             message, snippet, key_extra=key_extra, metric=metric, value=value,
-            value_raw=value_raw, unit=unit, rule=rule, extra=extra, now=now)
+            value_raw=value_raw, unit=unit, rule=rule, extra=ext, now=now,
+            source_unit=source_unit, column=column, evidence_path=ev_path,
+            rule_generation=rule_generation,
+            rule_version=rules_version if rule else None)
         out["anomaly_events"].append(res)
-        anomaly_seen[0] = True
+        if kind == "fatal_error" and fs.get("end_invalidated"):
+            fs["post_end_fatal"] = True
+            state["post_end_fatal"] = True
         return res
 
     def metric_token(name, token, unit, rule=None, check_bounds=False,
-                     rule_severity="abnormal", rule_desc=None):
-        mu = _monitor_update_metric(state, name, token, unit, source, line_no,
-                                    byte_offset, now, generation=gen)
+                     rule_severity="abnormal", rule_desc=None, source_unit=None,
+                     column=None, match_index=None, line_segment=None,
+                     multi_match=False):
+        rule_gen = rules_gen if rule else None
+        mu = _monitor_update_metric(
+            state, name, token, unit, source, line_no, byte_offset, now,
+            generation=gen, rule_generation=rule_gen, source_unit=source_unit,
+            column=column, line_segment=line_segment, rule=rule)
         out["recognized"] = True
         if mu is None:
             return
+        unit_suffix = ""
+        if source_unit:
+            unit_suffix = f"|unit:{source_unit}"
+        elif multi_match and column is not None:
+            unit_suffix = f"|col:{column}"
         if not mu.get("finite"):
             val, parsed = _monitor_parse_token(token)
             if parsed and val is not None and not math.isfinite(val):
                 metric_nonfinite[0] = True
+                key_extra = f"metric:{name}{unit_suffix}"
+                if rule_gen is not None:
+                    key_extra += f"|rg:{rule_gen}"
                 rec_anomaly("non_finite", "critical",
                             f"non-finite value for metric {name}: {token}",
-                            key_extra=f"metric:{name}", metric=name, value=val,
-                            value_raw=str(token), unit=unit, rule=rule)
+                            key_extra=key_extra, metric=name, value=val,
+                            value_raw=str(token), unit=unit, rule=rule,
+                            source_unit=source_unit, column=column,
+                            rule_generation=rule_gen, match_index=match_index)
             else:
                 rec_anomaly("invalid_metric_value", "note",
                             f"metric {name} value not parseable: {token}",
-                            key_extra=f"invalid:{name}", metric=name,
-                            value_raw=str(token), unit=unit, rule=rule)
+                            key_extra=f"invalid:{name}{unit_suffix}", metric=name,
+                            value_raw=str(token), unit=unit, rule=rule,
+                            source_unit=source_unit, column=column,
+                            rule_generation=rule_gen, match_index=match_index)
             return
         v = mu["value"]
-        # a finite value recovers an open non-finite anomaly for this metric
         recovered = _monitor_recover_anomaly(
-            state, "non_finite", source, f"metric:{name}", now,
+            state, "non_finite", source, f"metric:{name}{unit_suffix}", now,
             source_line={"line": line_no, "offset": byte_offset}, value=v,
-            value_raw=str(token), reason="finite value observed")
+            value_raw=str(token), reason="finite value observed in same generation",
+            generation=gen, rule_generation=rule_gen)
         for r in recovered:
             out.setdefault("recovered_events", []).append(r)
         if check_bounds:
             rule_name = rule or name
-            key_extra = f"rule:{rule_name}"
-            violated = False
-            rmeta = compiled_rules.get("_by_name", {}).get(rule_name) if compiled_rules else None
+            key_extra = f"rule:{rule_name}{unit_suffix}"
+            if rule_gen is not None:
+                key_extra += f"|rg:{rule_gen}"
+            rmeta = (compiled_rules or {}).get("_by_name", {}).get(rule_name)
             mn = rmeta.get("min") if rmeta else None
             mx = rmeta.get("max") if rmeta else None
-            if mn is not None and v < mn:
-                violated = True
-            if mx is not None and v > mx:
-                violated = True
+            violated = ((mn is not None and v < mn) or (mx is not None and v > mx))
             if violated:
                 rec_anomaly("rule_violation", rule_severity,
                             f"rule {rule_name} value {v}{(' ' + unit) if unit else ''} "
@@ -5480,17 +5553,20 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
                             + (f" ({rule_desc})" if rule_desc else ""),
                             key_extra=key_extra, metric=name, value=v,
                             value_raw=str(token), unit=unit, rule=rule_name,
+                            source_unit=source_unit, column=column,
+                            rule_generation=rule_gen, match_index=match_index,
                             extra={"rule_min": mn, "rule_max": mx})
             else:
                 recovered = _monitor_recover_anomaly(
                     state, "rule_violation", source, key_extra, now,
                     source_line={"line": line_no, "offset": byte_offset}, value=v,
-                    value_raw=str(token), reason="value returned within configured bounds")
+                    value_raw=str(token),
+                    reason="value returned within configured bounds in same generation",
+                    generation=gen, rule_generation=rule_gen)
                 for r in recovered:
                     out.setdefault("recovered_events", []).append(r)
 
     matched_metric = False
-    # Time / physical time and rollback detection.
     mt = MONITOR_TIME_RE.match(text)
     if mt:
         tok = mt.group(1)
@@ -5498,25 +5574,29 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         out["recognized"] = True
         matched_metric = True
         if parsed and val is not None and math.isfinite(val):
-            prev = state.get("physical_time")
+            prev = fs.get("physical_time")
             if prev is not None and val < float(prev) - 1e-12 * max(1.0, abs(float(prev))):
+                fs["time_rollbacks"] = int(fs.get("time_rollbacks", 0)) + 1
                 state["time_rollbacks"] = int(state.get("time_rollbacks", 0)) + 1
                 rec_anomaly("time_rollback", "abnormal",
-                            f"physical time decreased from {prev} to {val}",
+                            f"source physical time decreased from {prev} to {val} "
+                            f"in generation {gen}",
                             key_extra="time", value=val, value_raw=tok,
-                            extra={"previous_value": prev})
+                            extra={"previous_value": prev,
+                                   "previous_time": prev, "new_time": val})
                 state.setdefault("run_segments", []).append({
                     "started_at": _monitor_iso(now), "source": source,
                     "generation": gen, "reason": "time_rollback",
                     "previous_time": prev, "new_time": val})
                 gap = _monitor_append_gap(
                     state, source, "time_rollback",
-                    f"Time decreased from {prev} to {val} at line {line_no}",
+                    f"Time decreased from {prev} to {val} at line {line_no} "
+                    f"(source={source}, generation={gen})",
                     line=line_no, offset=byte_offset, generation=gen,
-                    previous_time=prev, new_time=val)
+                    previous_time=prev, new_time=val, evidence_path=ev_path)
                 out["gap_events"].append(gap)
+            fs["physical_time"] = val
             state["physical_time"] = val
-            out["recognized"] = True
         elif parsed and val is not None and not math.isfinite(val):
             metric_nonfinite[0] = True
             rec_anomaly("non_finite", "critical",
@@ -5533,7 +5613,8 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         matched_metric = True
     mi = MONITOR_ITER_RE.match(text)
     if mi:
-        state["iteration"] = int(mi.group(1))
+        fs["iteration"] = int(mi.group(1))
+        state["iteration"] = fs["iteration"]
         out["recognized"] = True
         matched_metric = True
     md = MONITOR_DELTAT_RE.search(text)
@@ -5566,25 +5647,47 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
                 metric_token(f"{prefix}{fld}", m2.group("val"), None)
                 matched_metric = True
 
-    # Configured rules (arbitrary metrics/coupling/conservation/heat flux etc).
+    # Configured rules: evaluate every match on the line, preserving rank/source
+    # unit and position; multiple matches on one line must not cancel each other.
     for rule in (compiled_rules or {}).get("metrics") or []:
-        m = rule["regex"].search(text)
-        if not m:
+        rx = rule.get("regex")
+        matches = list(rx.finditer(text)) if rx is not None else []
+        if not matches:
             continue
         group = rule.get("value_group", "value")
-        token = m.group(group)
-        metric_token(rule["name"], token, rule.get("unit"), rule=rule["name"],
-                     check_bounds=(rule.get("min") is not None or rule.get("max") is not None),
-                     rule_severity=rule.get("severity", "abnormal"),
-                     rule_desc=rule.get("description"))
-        matched_metric = True
+        multi = len(matches) > 1
+        unit_counts = {}
+        for mi_idx, m in enumerate(matches):
+            unit = _monitor_source_unit_for_match(text, m)
+            unit_counts[unit] = unit_counts.get(unit, 0) + 1
+        for mi_idx, m in enumerate(matches):
+            try:
+                token = m.group(group)
+            except (IndexError, KeyError):
+                continue
+            unit = _monitor_source_unit_for_match(text, m)
+            if unit is not None and unit_counts.get(unit, 0) > 1:
+                unit_out = f"{unit}@col:{m.start()}"
+            else:
+                unit_out = unit
+            col = m.start()
+            metric_token(
+                rule["name"], token, rule.get("unit"), rule=rule["name"],
+                check_bounds=(rule.get("min") is not None or rule.get("max") is not None),
+                rule_severity=rule.get("severity", "abnormal"),
+                rule_desc=rule.get("description"), source_unit=unit_out,
+                column=col, match_index=mi_idx, line_segment=m.group(0),
+                multi_match=multi)
+            matched_metric = True
 
-    # Phases (configured, plus a few generic OpenFOAM markers).
     def set_phase(new_phase):
-        if state.get("phase") != new_phase:
+        old = fs.get("phase")
+        if old != new_phase:
             state.setdefault("phase_history", []).append({
-                "phase": new_phase, "source": source, "line": line_no,
-                "offset": byte_offset, "generation": gen, "at": _monitor_iso(now)})
+                "phase": new_phase, "old_phase": old, "source": source,
+                "line": line_no, "offset": byte_offset, "generation": gen,
+                "at": _monitor_iso(now)})
+        fs["phase"] = new_phase
         state["phase"] = new_phase
 
     for ph in (compiled_rules or {}).get("phases") or []:
@@ -5596,14 +5699,17 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         out["recognized"] = True
     for pat in end_patterns or []:
         if pat.search(text):
-            state["end_seen"] = True
-            state["end_source"] = source
-            state["end_line"] = line_no
+            fs["end_seen"] = True
+            fs["end_source"] = source
+            fs["end_line"] = line_no
+            fs["end_offset"] = byte_offset
+            fs["end_generation"] = gen
+            fs["end_stream_line"] = stream_line
+            fs["end_at"] = _monitor_iso(now)
+            fs["end_invalidated"] = False
             set_phase("end")
             out["recognized"] = True
 
-    # Hard anomaly text patterns. These are intrinsic log markers, not
-    # invented physical thresholds.
     fatal = bool(MONITOR_FATAL_RE.search(text))
     if fatal:
         rec_anomaly("fatal_error", "critical",
@@ -5637,7 +5743,9 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
             recovered = _monitor_recover_anomaly(
                 state, "non_finite", source, f"label:{generic_label}", now,
                 source_line={"line": line_no, "offset": byte_offset}, value=gv,
-                value_raw=generic_value_token, reason="finite value observed for same field")
+                value_raw=generic_value_token,
+                reason="finite value observed for same field in same generation",
+                generation=gen)
             for r in recovered:
                 out.setdefault("recovered_events", []).append(r)
     low = text.lower()
@@ -5665,20 +5773,334 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         out["recognized"] = True
     return out
 
+def _monitor_b64decode(s):
+    import base64
+    if not s:
+        return b""
+    try:
+        return base64.b64decode(s.encode("ascii"))
+    except Exception:
+        return b""
+
+
+def _monitor_b64encode(b):
+    import base64
+    return base64.b64encode(b).decode("ascii") if b else ""
+
+
+def _monitor_archive_fs_metrics(state, source, fs):
+    metrics = fs.get("metrics") or {}
+    if not metrics:
+        return
+    hist = state.setdefault("historical_metrics", {})
+    key = f"{source}#g{fs.get('metrics_generation', fs.get('generation', 0))}"
+    hist[key] = metrics
+    if len(hist) > 100:
+        for k in list(hist.keys())[:len(hist) - 100]:
+            hist.pop(k, None)
+
+
+def _monitor_reset_generation(state, source, fs, reason, now):
+    _monitor_archive_fs_metrics(state, source, fs)
+    fs["generation"] = int(fs.get("generation", 0)) + 1
+    fs["offset"] = 0
+    fs["line"] = 0
+    fs["partial_b64"] = ""
+    fs["tail_b64"] = ""
+    fs["tail_len"] = 0
+    fs["metrics"] = {}
+    fs["metrics_generation"] = fs["generation"]
+    fs["physical_time"] = None
+    fs["iteration"] = None
+    fs["phase"] = None
+    fs["end_seen"] = False
+    fs["end_line"] = None
+    fs["end_offset"] = None
+    fs["end_generation"] = None
+    fs["end_stream_line"] = None
+    fs["end_at"] = None
+    fs["end_invalidated"] = False
+    fs["post_end_fatal"] = False
+    state.setdefault("run_segments", []).append({
+        "started_at": _monitor_iso(now), "source": source,
+        "generation": fs["generation"], "reason": reason})
+    return fs["generation"]
+
+
+def _monitor_consume_buffer(cfg, state, source, fs, compiled_rules, end_patterns,
+                            now, buf, buf_start, out, evidence_path=None,
+                            flush_remainder=False, rules_generation=None):
+    pos = 0
+    n = len(buf)
+    processed = 0
+    while pos < n:
+        nl = buf.find(b"\\n", pos)
+        if nl == -1:
+            break
+        raw_b = buf[pos:nl]
+        line_off = buf_start + pos
+        line_end = line_off + len(raw_b)
+        fs["line"] = int(fs.get("line", 0)) + 1
+        fs["stream_line"] = int(fs.get("stream_line", 0)) + 1
+        raw_line = raw_b.decode("utf-8", "replace")
+        res = _monitor_process_line(
+            cfg, state, compiled_rules, end_patterns, source, fs,
+            fs["line"], line_off, fs["stream_line"], raw_line, now,
+            evidence_path=evidence_path, line_end_offset=line_end,
+            unterminated_tail=False, rules_generation=rules_generation)
+        out["lines_processed"] += 1
+        processed += 1
+        out["anomaly_events"].extend(res.get("anomaly_events", []))
+        out["recovered_events"].extend(res.get("recovered_events", []))
+        out["gap_events"].extend(res.get("gap_events", []))
+        if res.get("recognized"):
+            fs["recognized_lines"] = int(fs.get("recognized_lines", 0)) + 1
+            state["recognized_lines_total"] = int(state.get("recognized_lines_total", 0)) + 1
+        else:
+            fs["unparsed_lines"] = int(fs.get("unparsed_lines", 0)) + 1
+            state["unparsed_lines_total"] = int(state.get("unparsed_lines_total", 0)) + 1
+        fs["lines_read"] = int(fs.get("lines_read", 0)) + 1
+        state["lines_read_total"] = int(state.get("lines_read_total", 0)) + 1
+        pos = nl + 1
+    remainder = buf[pos:]
+    if flush_remainder and remainder:
+        raw_b = remainder
+        line_off = buf_start + pos
+        line_end = line_off + len(raw_b)
+        fs["line"] = int(fs.get("line", 0)) + 1
+        fs["stream_line"] = int(fs.get("stream_line", 0)) + 1
+        raw_line = raw_b.decode("utf-8", "replace")
+        res = _monitor_process_line(
+            cfg, state, compiled_rules, end_patterns, source, fs,
+            fs["line"], line_off, fs["stream_line"], raw_line, now,
+            evidence_path=evidence_path, line_end_offset=line_end,
+            unterminated_tail=True, rules_generation=rules_generation)
+        out["lines_processed"] += 1
+        processed += 1
+        out["tail_flushed"] = True
+        out["anomaly_events"].extend(res.get("anomaly_events", []))
+        out["recovered_events"].extend(res.get("recovered_events", []))
+        out["gap_events"].extend(res.get("gap_events", []))
+        if res.get("recognized"):
+            fs["recognized_lines"] = int(fs.get("recognized_lines", 0)) + 1
+            state["recognized_lines_total"] = int(state.get("recognized_lines_total", 0)) + 1
+        else:
+            fs["unparsed_lines"] = int(fs.get("unparsed_lines", 0)) + 1
+            state["unparsed_lines_total"] = int(state.get("unparsed_lines_total", 0)) + 1
+        fs["lines_read"] = int(fs.get("lines_read", 0)) + 1
+        state["lines_read_total"] = int(state.get("lines_read_total", 0)) + 1
+        fs["partial_b64"] = ""
+        remainder = b""
+    elif flush_remainder:
+        fs["partial_b64"] = ""
+    else:
+        if len(remainder) > MONITOR_MAX_PARTIAL_BYTES:
+            fs["partial_b64"] = ""
+            gap = _monitor_append_gap(
+                state, source, "partial_line_too_long",
+                f"unterminated/log partial line exceeded {MONITOR_MAX_PARTIAL_BYTES} bytes; dropped",
+                evidence_path=evidence_path)
+            out["gap_events"].append(gap)
+        elif remainder:
+            fs["partial_b64"] = _monitor_b64encode(remainder)
+        else:
+            fs["partial_b64"] = ""
+    return processed
+
+
+def _monitor_read_raw_at(path, start, length):
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        return fh.read(length)
+
+
+def _monitor_find_inode_path(source, old_inode, cfg):
+    dirn = os.path.dirname(source) or "/"
+    try:
+        entries = list(os.scandir(dirn))
+    except OSError as e:
+        return None, f"scandir_error:{type(e).__name__}:{e}"
+    count = 0
+    for ent in entries:
+        count += 1
+        if count > 16384:
+            break
+        p = ent.path
+        if p == source:
+            continue
+        try:
+            if ent.is_symlink():
+                continue
+            st = ent.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and [int(st.st_dev), int(st.st_ino)] == list(old_inode):
+            denied = check_path_denied(p, cfg) if cfg is not None else None
+            if denied:
+                return None, f"denied:{denied}"
+            return p, None
+    return None, "inode_not_found"
+
+
+def _monitor_drain_rotated_tail(cfg, state, source, fs, compiled_rules, end_patterns,
+                                now, old_inode, out, evidence_path=None):
+    res = {
+        "found": False, "old_path": None, "bytes": 0, "lines": 0,
+        "partial_flushed": False, "incomplete": False,
+        "unavailable_reason": None, "tail_recoverable": None,
+        "credibility": None, "old_offset": int(fs.get("offset", 0)),
+        "old_line": int(fs.get("line", 0)),
+    }
+    old_path, reason = _monitor_find_inode_path(source, old_inode, cfg)
+    if not old_path:
+        res["unavailable_reason"] = reason
+        res["tail_recoverable"] = False
+        res["credibility"] = "tail_unavailable_unknown_bytes"
+        fs["last_rotated_tail"] = dict(res)
+        gap = _monitor_append_gap(
+            state, source, "rotated_tail_unavailable",
+            f"previous log inode {old_inode} no longer found ({reason}); bytes after "
+            f"offset {res['old_offset']} could not be read; coverage is incomplete",
+            old_inode=list(old_inode), old_offset=res["old_offset"],
+            old_line=res["old_line"], tail_recoverable=False,
+            credibility=res["credibility"])
+        out["gap_events"].append(gap)
+        return res
+    res["found"] = True
+    res["old_path"] = old_path
+    t0 = time.monotonic()
+    rounds = 0
+    try:
+        st = os.stat(old_path)
+        if [int(st.st_dev), int(st.st_ino)] != list(old_inode):
+            raise OSError("identity changed while draining rotated tail")
+        rules_generation = int(state.get("rules_generation", 0))
+        while (rounds < MONITOR_ROTATED_TAIL_MAX_ROUNDS
+               and res["bytes"] < MONITOR_ROTATED_TAIL_MAX_BYTES
+               and time.monotonic() - t0 < MONITOR_DRAIN_MAX_SECONDS):
+            try:
+                st = os.stat(old_path)
+            except OSError:
+                break
+            if st.st_size <= int(fs.get("offset", 0)):
+                break
+            want = min(st.st_size - int(fs.get("offset", 0)),
+                       int(state["spec"].get("max_read_bytes") or MONITOR_DEFAULT_MAX_READ_BYTES))
+            data = _monitor_read_raw_at(old_path, int(fs.get("offset", 0)), want)
+            if not data:
+                break
+            start = int(fs.get("offset", 0))
+            old_partial = _monitor_b64decode(fs.get("partial_b64") or "")
+            buf = old_partial + data
+            buf_start = start - len(old_partial)
+            fs["offset"] = start + len(data)
+            fs["bytes_read"] = int(fs.get("bytes_read", 0)) + len(data)
+            state["bytes_read_total"] = int(state.get("bytes_read_total", 0)) + len(data)
+            out["bytes_processed"] += len(data)
+            lines_before = int(out.get("lines_processed", 0))
+            _monitor_consume_buffer(
+                cfg, state, source, fs, compiled_rules, end_patterns, now,
+                buf, buf_start, out, evidence_path=old_path,
+                flush_remainder=False, rules_generation=rules_generation)
+            res["lines"] += int(out.get("lines_processed", 0)) - lines_before
+            res["bytes"] += len(data)
+            rounds += 1
+        try:
+            st_end = os.stat(old_path)
+        except OSError:
+            st_end = None
+        if st_end is not None and int(fs.get("offset", 0)) < int(st_end.st_size):
+            res["incomplete"] = True
+            res["tail_recoverable"] = False
+            res["credibility"] = "tail_partially_unreadable"
+            gap = _monitor_append_gap(
+                state, source, "rotated_tail_incomplete",
+                f"rotated old file {old_path} still has "
+                f"{int(st_end.st_size) - int(fs.get('offset', 0))} unread bytes "
+                "after bounded drain; coverage is incomplete",
+                old_path=old_path, offset=fs.get("offset"), new_size=st_end.st_size,
+                tail_recoverable=False, credibility=res["credibility"])
+            out["gap_events"].append(gap)
+        if fs.get("partial_b64"):
+            rem = _monitor_b64decode(fs.get("partial_b64") or "")
+            if rem:
+                tail_start = int(fs.get("offset", 0)) - len(rem)
+                gap = _monitor_append_gap(
+                    state, source, "partial_line_at_rotation",
+                    f"rotated old file {old_path} ended with {len(rem)} bytes without "
+                    "newline; processed as unterminated tail (continuation in new file "
+                    "cannot be merged)",
+                    old_path=old_path, offset=tail_start, length=len(rem),
+                    preview=truncate_text(redact_text(rem.decode("utf-8", "replace")), 300),
+                    evidence_path=old_path)
+                out["gap_events"].append(gap)
+                _monitor_consume_buffer(
+                    cfg, state, source, fs, compiled_rules, end_patterns, now,
+                    rem, tail_start, out, evidence_path=old_path,
+                    flush_remainder=True, rules_generation=rules_generation)
+                res["partial_flushed"] = True
+        if res["tail_recoverable"] is None:
+            res["tail_recoverable"] = True
+            res["credibility"] = "tail_drained"
+        fs["last_rotated_tail"] = dict(res)
+        if res["bytes"] > 0 or res["partial_flushed"] or res["incomplete"]:
+            gap = _monitor_append_gap(
+                state, source, "rotated_tail_drained",
+                f"rotated old file {old_path} tail processed: bytes={res['bytes']} "
+                f"lines={res['lines']} partial_flushed={res['partial_flushed']} "
+                f"incomplete={res['incomplete']}",
+                old_path=old_path, bytes=res["bytes"], lines=res["lines"],
+                partial_flushed=res["partial_flushed"],
+                tail_recoverable=res["tail_recoverable"],
+                credibility=res["credibility"])
+            out["gap_events"].append(gap)
+    except OSError as e:
+        res["unavailable_reason"] = f"read_error:{type(e).__name__}:{e}"
+        res["tail_recoverable"] = False
+        res["credibility"] = "tail_unavailable_unknown_bytes"
+        fs["last_rotated_tail"] = dict(res)
+        gap = _monitor_append_gap(
+            state, source, "rotated_tail_unavailable",
+            f"failed reading rotated old file {old_path}: {type(e).__name__}: {e}; "
+            "coverage is incomplete",
+            old_path=old_path, old_offset=res["old_offset"],
+            old_line=res["old_line"], tail_recoverable=False,
+            credibility=res["credibility"])
+        out["gap_events"].append(gap)
+    return res
+
+
+def _monitor_flush_unterminated_tail(cfg, state, source, fs, compiled_rules,
+                                     end_patterns, now, out, evidence_path=None):
+    if not fs.get("partial_b64"):
+        return False
+    rem = _monitor_b64decode(fs.get("partial_b64") or "")
+    fs["partial_b64"] = ""
+    if not rem:
+        return False
+    tail_start = max(0, int(fs.get("offset", 0)) - len(rem))
+    fs["partial_b64"] = _monitor_b64encode(rem)
+    gap = _monitor_append_gap(
+        state, source, "unterminated_tail_processed",
+        f"unterminated tail line ({len(rem)} bytes, no trailing newline) processed "
+        "with unterminated_tail=True",
+        offset=tail_start, length=len(rem), evidence_path=evidence_path or source)
+    out["gap_events"].append(gap)
+    _monitor_consume_buffer(
+        cfg, state, source, fs, compiled_rules, end_patterns, now,
+        rem, tail_start, out, evidence_path=evidence_path,
+        flush_remainder=True, rules_generation=int(state.get("rules_generation", 0)))
+    return True
+
 
 def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
     fs = state["files"].get(source)
     if fs is None:
-        fs = state["files"][source] = {
-            "path": source, "exists": False, "inode": None, "offset": 0, "line": 0,
-            "stream_line": 0, "generation": 0, "partial_b64": "",
-            "bytes_read": 0, "lines_read": 0, "unparsed_lines": 0,
-            "recognized_lines": 0, "read_errors": 0, "rotations": 0,
-            "truncations": 0, "missing_since": None, "last_read_at": None,
-            "last_read_range": None, "read_ranges": [],
-        }
+        fs = state["files"][source] = _monitor_default_fs(source)
+    _monitor_upgrade_fs(fs, source)
     out = {"anomaly_events": [], "recovered_events": [], "gap_events": [],
-           "lines_processed": 0, "bytes_processed": 0, "backlog_bytes": 0}
+           "lines_processed": 0, "bytes_processed": 0, "backlog_bytes": 0,
+           "tail_flushed": False, "rewrite_detected": False}
     try:
         rp_now = os.path.realpath(source)
         lst = os.lstat(source)
@@ -5742,32 +6164,40 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
     reset_for_rotation = False
     first_seen = previous_inode is None
     if previous_inode is not None and ident != list(previous_inode):
-        fs["generation"] = int(fs.get("generation", 0)) + 1
+        old_inode = list(previous_inode)
+        old_offset = int(fs.get("offset", 0))
+        old_line = int(fs.get("line", 0))
+        old_gen = int(fs.get("generation", 0))
+        tail_res = _monitor_drain_rotated_tail(
+            cfg, state, source, fs, compiled_rules, end_patterns, now,
+            old_inode, out)
+        new_gen = _monitor_reset_generation(state, source, fs, "log_rotated", now)
         fs["rotations"] = int(fs.get("rotations", 0)) + 1
-        fs["offset"] = 0
-        fs["line"] = 0
-        fs["partial_b64"] = ""
         fs["inode"] = ident
         fs["exists"] = True
         fs["missing_since"] = None
         reset_for_rotation = True
-        state["physical_time"] = None
-        state["iteration"] = None
-        state.setdefault("run_segments", []).append({
-            "started_at": _monitor_iso(now), "source": source,
-            "generation": fs["generation"], "reason": "log_rotated"})
+        detail = (f"log rotated/replaced (old inode {old_inode}, new inode {ident}); "
+                  f"new generation {new_gen}; old tail {tail_res}")
         gap = _monitor_append_gap(
-            state, source, "log_rotated",
-            f"log rotated/replaced (old inode {previous_inode}, new inode {ident}); "
-            "reading new generation from offset 0; previous partial line dropped",
-            generation=fs["generation"])
+            state, source, "log_rotated", detail,
+            generation=new_gen, old_generation=old_gen,
+            old_offset=old_offset, old_line=old_line,
+            old_inode=old_inode, new_inode=ident,
+            old_path=tail_res.get("old_path"),
+            tail_recoverable=tail_res.get("tail_recoverable"),
+            tail_bytes=tail_res.get("bytes"),
+            credibility=tail_res.get("credibility"))
         out["gap_events"].append(gap)
         res = _monitor_record_anomaly(
-            state, source, fs["generation"], 0, 0, fs.get("stream_line", 0),
+            state, source, new_gen, 0, 0, fs.get("stream_line", 0),
             "log_rotation", "note",
-            f"log rotated/replaced; new generation {fs['generation']}",
+            f"log rotated/replaced; new generation {new_gen}; old_gen={old_gen}",
             "log rotation/replacement observed", key_extra="log_rotation",
-            now=now, extra={"gap_kind": "log_rotated"})
+            now=now, extra={"gap_kind": "log_rotated",
+                            "old_generation": old_gen, "new_inode": ident,
+                            "old_tail_recoverable": tail_res.get("tail_recoverable"),
+                            "old_path": tail_res.get("old_path")})
         out["anomaly_events"].append(res)
     elif not fs.get("exists") and not first_seen:
         fs["exists"] = True
@@ -5783,6 +6213,7 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
         fs["exists"] = True
         fs["missing_since"] = None
         fs["inode"] = ident
+        fs["metrics_generation"] = int(fs.get("generation", 0))
         if was_missing:
             gap = _monitor_append_gap(state, source, "log_appeared",
                                       "log file appeared after being missing; reading from offset 0",
@@ -5793,41 +6224,93 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
         fs["missing_since"] = None
         fs["inode"] = ident
 
-    if not reset_for_rotation and st.st_size < int(fs.get("offset", 0)):
-        old_offset = int(fs.get("offset", 0))
-        fs["generation"] = int(fs.get("generation", 0)) + 1
-        fs["truncations"] = int(fs.get("truncations", 0)) + 1
-        fs["offset"] = 0
-        fs["line"] = 0
-        fs["partial_b64"] = ""
-        state["physical_time"] = None
-        state["iteration"] = None
-        state.setdefault("run_segments", []).append({
-            "started_at": _monitor_iso(now), "source": source,
-            "generation": fs["generation"], "reason": "log_truncated"})
-        gap = _monitor_append_gap(
-            state, source, "log_truncated",
-            f"log truncated from {old_offset} to {st.st_size} bytes; starting new "
-            f"generation {fs['generation']} from offset 0",
-            old_offset=old_offset, new_size=st.st_size,
-            generation=fs["generation"])
-        out["gap_events"].append(gap)
-        res = _monitor_record_anomaly(
-            state, source, fs["generation"], 0, 0, fs.get("stream_line", 0),
-            "log_truncation", "abnormal",
-            f"log truncated from {old_offset} to {st.st_size} bytes",
-            "log truncation observed", key_extra="log_truncation", now=now,
-            extra={"gap_kind": "log_truncated", "old_offset": old_offset,
-                   "new_size": st.st_size})
-        out["anomaly_events"].append(res)
+    # Same-generation truncation / rewrite detection.
+    if not reset_for_rotation:
+        if int(st.st_size) < int(fs.get("offset", 0)):
+            old_offset = int(fs.get("offset", 0))
+            old_line = int(fs.get("line", 0))
+            old_gen = int(fs.get("generation", 0))
+            if fs.get("partial_b64"):
+                gap = _monitor_append_gap(
+                    state, source, "partial_line_dropped_truncation",
+                    "partial line discarded after in-place truncation",
+                    offset=fs.get("offset"), generation=old_gen)
+                out["gap_events"].append(gap)
+            new_gen = _monitor_reset_generation(state, source, fs, "log_truncated", now)
+            fs["truncations"] = int(fs.get("truncations", 0)) + 1
+            gap = _monitor_append_gap(
+                state, source, "log_truncated",
+                f"log truncated from {old_offset} to {st.st_size} bytes; starting new "
+                f"generation {new_gen} from offset 0",
+                old_offset=old_offset, new_size=st.st_size,
+                generation=new_gen, old_generation=old_gen, old_line=old_line)
+            out["gap_events"].append(gap)
+            res = _monitor_record_anomaly(
+                state, source, new_gen, 0, 0, fs.get("stream_line", 0),
+                "log_truncation", "abnormal",
+                f"log truncated from {old_offset} to {st.st_size} bytes; new generation {new_gen}",
+                "log truncation observed", key_extra="log_truncation", now=now,
+                extra={"gap_kind": "log_truncated", "old_offset": old_offset,
+                       "new_size": st.st_size, "old_generation": old_gen})
+            out["anomaly_events"].append(res)
+        elif int(fs.get("offset", 0)) > 0 and fs.get("tail_b64"):
+            old_offset = int(fs.get("offset", 0))
+            old_tail = _monitor_b64decode(fs.get("tail_b64") or "")
+            if old_tail:
+                try:
+                    cur_tail = _monitor_read_raw_at(
+                        source, max(0, old_offset - len(old_tail)), len(old_tail))
+                except OSError as e:
+                    fs["read_errors"] = int(fs.get("read_errors", 0)) + 1
+                    gap = _monitor_append_gap(
+                        state, source, "continuity_check_error",
+                        f"cannot verify log continuity window: {type(e).__name__}: {e}")
+                    out["gap_events"].append(gap)
+                    cur_tail = old_tail
+                if cur_tail != old_tail:
+                    old_line = int(fs.get("line", 0))
+                    old_gen = int(fs.get("generation", 0))
+                    if fs.get("partial_b64"):
+                        gap = _monitor_append_gap(
+                            state, source, "partial_line_dropped_rewrite",
+                            "partial line discarded after in-place rewrite",
+                            offset=old_offset, generation=old_gen)
+                        out["gap_events"].append(gap)
+                    new_gen = _monitor_reset_generation(state, source, fs, "log_rewritten", now)
+                    fs["rewrites"] = int(fs.get("rewrites", 0)) + 1
+                    fs["last_rewrite"] = {
+                        "at": _monitor_iso(now), "old_offset": old_offset,
+                        "old_line": old_line, "old_generation": old_gen,
+                        "new_generation": new_gen, "window_bytes": len(old_tail),
+                        "new_size": int(st.st_size)}
+                    out["rewrite_detected"] = True
+                    gap = _monitor_append_gap(
+                        state, source, "log_rewritten",
+                        f"in-place rewrite detected (same inode, continuity window "
+                        f"{len(old_tail)} bytes changed); starting new generation "
+                        f"{new_gen} from offset 0",
+                        old_offset=old_offset, new_size=st.st_size,
+                        old_line=old_line, old_generation=old_gen,
+                        generation=new_gen, window_bytes=len(old_tail))
+                    out["gap_events"].append(gap)
+                    res = _monitor_record_anomaly(
+                        state, source, new_gen, 0, 0, fs.get("stream_line", 0),
+                        "log_rewrite", "abnormal",
+                        f"in-place log rewrite detected; new generation {new_gen} "
+                        f"from offset 0 (old offset {old_offset}, old generation {old_gen})",
+                        "in-place rewrite observed", key_extra="log_rewrite", now=now,
+                        extra={"gap_kind": "log_rewritten", "old_offset": old_offset,
+                               "new_size": st.st_size, "old_generation": old_gen,
+                               "window_bytes": len(old_tail)})
+                    out["anomaly_events"].append(res)
+                    out["rewrite_detected"] = True
 
     offset = int(fs.get("offset", 0))
-    if st.st_size > offset:
-        want = min(st.st_size - offset, int(state["spec"].get("max_read_bytes") or MONITOR_DEFAULT_MAX_READ_BYTES))
+    if int(st.st_size) > offset:
+        want = min(int(st.st_size) - offset,
+                   int(state["spec"].get("max_read_bytes") or MONITOR_DEFAULT_MAX_READ_BYTES))
         try:
-            with open(source, "rb") as fh:
-                fh.seek(offset)
-                data = fh.read(want)
+            data = _monitor_read_raw_at(source, offset, want)
         except OSError as e:
             fs["read_errors"] = int(fs.get("read_errors", 0)) + 1
             gap = _monitor_append_gap(state, source, "log_read_error",
@@ -5836,18 +6319,14 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
             return out
         if data:
             start_offset = offset
-            old_partial = b""
-            if fs.get("partial_b64"):
-                try:
-                    import base64
-                    old_partial = base64.b64decode(fs["partial_b64"].encode("ascii"))
-                except Exception:
-                    old_partial = b""
-                    gap = _monitor_append_gap(state, source, "partial_line_corrupt",
-                                              "stored partial line could not be decoded; dropped")
-                    out["gap_events"].append(gap)
+            old_partial = _monitor_b64decode(fs.get("partial_b64") or "")
+            if fs.get("partial_b64") and not old_partial:
+                gap = _monitor_append_gap(state, source, "partial_line_corrupt",
+                                          "stored partial line could not be decoded; dropped")
+                out["gap_events"].append(gap)
             buf = old_partial + data
             buf_start = start_offset - len(old_partial)
+            old_tail_bytes = _monitor_b64decode(fs.get("tail_b64") or "")
             fs["offset"] = start_offset + len(data)
             fs["bytes_read"] = int(fs.get("bytes_read", 0)) + len(data)
             fs["last_read_at"] = _monitor_iso(now)
@@ -5857,52 +6336,18 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
             if len(ranges) > 100:
                 del ranges[:len(ranges) - 100]
             out["bytes_processed"] += len(data)
-            pos = 0
-            n = len(buf)
-            while pos < n:
-                nl = buf.find(b"\n", pos)
-                if nl == -1:
-                    break
-                raw_b = buf[pos:nl]
-                line_off = buf_start + pos
-                fs["line"] = int(fs.get("line", 0)) + 1
-                fs["stream_line"] = int(fs.get("stream_line", 0)) + 1
-                raw_line = raw_b.decode("utf-8", "replace")
-                res = _monitor_process_line(
-                    cfg, state, compiled_rules, end_patterns, source, fs,
-                    fs["line"], line_off, fs["stream_line"], raw_line, now)
-                out["lines_processed"] += 1
-                out["anomaly_events"].extend(res.get("anomaly_events", []))
-                out["recovered_events"].extend(res.get("recovered_events", []))
-                out["gap_events"].extend(res.get("gap_events", []))
-                if res.get("recognized"):
-                    fs["recognized_lines"] = int(fs.get("recognized_lines", 0)) + 1
-                    state["recognized_lines_total"] = int(state.get("recognized_lines_total", 0)) + 1
-                else:
-                    fs["unparsed_lines"] = int(fs.get("unparsed_lines", 0)) + 1
-                    state["unparsed_lines_total"] = int(state.get("unparsed_lines_total", 0)) + 1
-                fs["lines_read"] = int(fs.get("lines_read", 0)) + 1
-                state["lines_read_total"] = int(state.get("lines_read_total", 0)) + 1
-                pos = nl + 1
-            remainder = buf[pos:]
-            if len(remainder) > MONITOR_MAX_PARTIAL_BYTES:
-                fs["partial_b64"] = ""
-                gap = _monitor_append_gap(
-                    state, source, "partial_line_too_long",
-                    f"unterminated/log partial line exceeded {MONITOR_MAX_PARTIAL_BYTES} bytes; dropped")
-                out["gap_events"].append(gap)
-            elif remainder:
-                import base64
-                fs["partial_b64"] = base64.b64encode(remainder).decode("ascii")
-            else:
-                fs["partial_b64"] = ""
             state["bytes_read_total"] = int(state.get("bytes_read_total", 0)) + len(data)
-        backlog = max(0, int(st.st_size) - int(fs.get("offset", 0)))
-        out["backlog_bytes"] = backlog
-    else:
-        fs["last_read_at"] = fs.get("last_read_at")
+            _monitor_consume_buffer(
+                cfg, state, source, fs, compiled_rules, end_patterns, now,
+                buf, buf_start, out, evidence_path=source,
+                flush_remainder=False, rules_generation=int(state.get("rules_generation", 0)))
+            new_tail = (old_tail_bytes + data)[-MONITOR_CONTINUITY_WINDOW_BYTES:]
+            fs["tail_b64"] = _monitor_b64encode(new_tail)
+            fs["tail_len"] = len(new_tail)
+            fs["continuity_checked"] = True
+    backlog = max(0, int(st.st_size) - int(fs.get("offset", 0)))
+    out["backlog_bytes"] = backlog
     return out
-
 
 def _monitor_active_elapsed(state, now=None):
     now = now if now is not None else _monitor_now()
