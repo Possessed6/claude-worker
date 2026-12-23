@@ -8593,6 +8593,11 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
     inbox = root / "inbox"
     stop_requested = False
     changed = False
+    for _sub, _dir in (("inbox", inbox), ("replies", root / "replies"),
+                       ("acks", root / "acks")):
+        if _dir.is_symlink() or not _dir.is_dir():
+            raise WorkerError("INVALID_MONITOR_STATE",
+                              f"monitor {_sub} directory is missing or symlink")
     try:
         names = sorted(p.name for p in inbox.iterdir()
                        if p.is_file() and not p.is_symlink()
@@ -8636,15 +8641,6 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                 except OSError:
                     pass
             continue
-        for _sub in ("replies", "acks"):
-            _sp = root / _sub
-            if _sp.is_symlink() or not _sp.is_dir():
-                _monitor_append_jsonl(_monitor_events_path(root), {
-                    "ts": _monitor_iso(), "monitor_id": state.get("id"),
-                    "event": "monitor_error", "error_code": "INVALID_MONITOR_STATE",
-                    "message": f"refusing request: {_sub} directory is missing or symlink"})
-                raise WorkerError("INVALID_MONITOR_STATE",
-                                  f"monitor {_sub} directory is not a safe directory")
         processed = state.setdefault("processed_requests", [])
         if reqid and reqid in processed:
             try:
