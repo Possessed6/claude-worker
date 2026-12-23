@@ -1915,7 +1915,26 @@ class EventWriter:
             self._open(sid)
 
     def _prepare_existing_file(self):
-        fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        # Avoid leaving an empty newly created file behind if flock fails.
+        # Open an existing file without O_CREAT first; create exclusively only
+        # when absent, and unlink our own still-empty inode on lock failure.
+        created = False
+        fd = None
+        for _attempt in range(3):
+            try:
+                fd = os.open(str(self.path), os.O_RDWR | os.O_APPEND, 0o600)
+                created = False
+                break
+            except FileNotFoundError:
+                try:
+                    fd = os.open(str(self.path),
+                                 os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                    break
+                except FileExistsError:
+                    continue
+        if fd is None:
+            raise OSError(f"cannot open events file {self.path}")
         locked = False
         try:
             try:
@@ -1930,13 +1949,25 @@ class EventWriter:
                 self.boundary_warnings.append(tail["warning"])
             if tail.get("needs_separator"):
                 _write_all(fd, style_b)
+        except OSError:
+            if created and not locked:
+                try:
+                    st = os.lstat(str(self.path))
+                    if stat.S_ISREG(st.st_mode) and st.st_size == 0:
+                        os.unlink(str(self.path))
+                except OSError:
+                    pass
+            raise
         finally:
             if locked:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _open(self, sid):
         self.sid = sid
@@ -2531,6 +2562,7 @@ def do_call(args, cfg, task, resume_sid=None):
 
         sid = resume_sid
         actual_sid = None
+        runtime_identity_problem = [None]
         session_locked = [False]
         model_seen = None
         result_text = None
@@ -2546,11 +2578,23 @@ def do_call(args, cfg, task, resume_sid=None):
             nonlocal sid, actual_sid, model_seen, result_text, is_error, usage, total_cost, num_turns, saw_result
             if not isinstance(msg, dict):
                 return
-            m_sid = msg.get("session_id") or msg.get("sessionId")
-            if m_sid and not actual_sid:
-                actual_sid = str(m_sid)
-                if not sid:
-                    sid = actual_sid
+            m_sid, m_sid_problem, m_sid_field, _m_sid_kind = _extract_identity_fields(
+                msg, current_sid=resume_sid, subject="事件")
+            if m_sid_problem and not runtime_identity_problem[0]:
+                runtime_identity_problem[0] = (
+                    m_sid_problem + (f" (field={m_sid_field})" if m_sid_field else ""))
+                audit_warnings.append(
+                    "runtime event identity problem: " + runtime_identity_problem[0])
+            if m_sid:
+                if not actual_sid:
+                    actual_sid = str(m_sid)
+                    if not sid:
+                        sid = actual_sid
+                elif str(m_sid) != actual_sid and not runtime_identity_problem[0]:
+                    runtime_identity_problem[0] = (
+                        f"event session id {m_sid} contradicts earlier {actual_sid}")
+                    audit_warnings.append(
+                        "runtime event identity problem: " + runtime_identity_problem[0])
             if actual_sid and not session_locked[0] and actual_sid != (resume_sid or ""):
                 lock_path = STATE_DIR / "locks" / f"session-{actual_sid}.lock"
                 try:
@@ -2685,7 +2729,9 @@ def do_call(args, cfg, task, resume_sid=None):
         stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
         duration_s = round(time.monotonic() - t_run_start, 3)
 
-        session_mismatch = bool(resume_sid and actual_sid and actual_sid != resume_sid)
+        session_mismatch = bool(
+            runtime_identity_problem[0]
+            or (resume_sid and actual_sid and actual_sid != resume_sid))
         result_missing = not saw_result
 
         ok = (timeout_reason is None) and (exit_code == 0) and (not is_error) and saw_result and (not session_mismatch)
@@ -2696,8 +2742,12 @@ def do_call(args, cfg, task, resume_sid=None):
         elif timeout_reason == "stall":
             error_code, error_msg = "STALL_TIMEOUT", f"timeout (stall) after {duration_s}s without progress"
         elif session_mismatch:
-            error_code, error_msg = "SESSION_ID_MISMATCH", \
-                f"session id mismatch: requested {resume_sid}, actual {actual_sid}"
+            if runtime_identity_problem[0]:
+                error_code, error_msg = "SESSION_ID_MISMATCH", \
+                    "session id mismatch: " + runtime_identity_problem[0]
+            else:
+                error_code, error_msg = "SESSION_ID_MISMATCH", \
+                    f"session id mismatch: requested {resume_sid}, actual {actual_sid}"
         elif result_missing:
             error_code, error_msg = "RESULT_MISMATCH", \
                 f"worker exited without a result event (exit={exit_code})"
@@ -2895,7 +2945,10 @@ def _validate_legacy_pair(call, entry, init=None, sid=None, require_full=False,
                           check_length=False):
     if not isinstance(call, dict):
         return False, "调用记录无效"
-    call_sid = call.get("session_id")
+    call_sid, call_sid_problem, call_sid_field, _kind = _extract_call_session_identity(
+        call, sid)
+    if call_sid_problem:
+        return False, call_sid_problem + (f" (field={call_sid_field})" if call_sid_field else "")
     csid_ok = isinstance(call_sid, str) and bool(call_sid)
     if csid_ok and sid and call_sid != sid:
         return False, "调用记录 session_id 与当前会话不一致"
