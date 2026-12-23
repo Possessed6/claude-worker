@@ -3838,6 +3838,32 @@ class TestMonitor(Base):
                 self.assertEqual(mode, 0o700, f"monitor dir mode {pth}")
             elif pth.is_file():
                 self.assertEqual(mode, 0o600, f"monitor file mode {pth}")
+        # log path swapped to a symlink is refused; sensitive target content never read;
+        # update triggers an immediate re-check even with a long interval
+        log_l = self.case / "link.log"
+        log_l.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                         encoding="utf-8")
+        secret = self.outside / "secret_log.txt"
+        secret.write_text("SECRET_LOG_CONTENT_DO_NOT_REPRODUCE\n", encoding="utf-8")
+        self.start_mon("m-link", log_l, interval="30", report_interval="60")
+        self.wait_for(lambda: self.state_of("m-link")["checks"] >= 1)
+        self.append_bytes(log_l, "Time = 2.0\n")
+        r, up2 = self.mon("update", "m-link", "--max-checks", "50", "--json")
+        self.assertEqual(r.returncode, 0, up2)
+        self.wait_for(lambda: self.state_of("m-link")["physical_time"] == 2.0, timeout=3)
+        lines_before = self.state_of("m-link")["lines_read_total"]
+        r, up3 = self.mon("update", "m-link", "--interval-s", "0.1", "--json")
+        self.assertEqual(r.returncode, 0, up3)
+        log_l.unlink()
+        os.symlink(str(secret), str(log_l))
+        self.wait_for(lambda: any(g["kind"] == "log_symlink_refused"
+                                  for g in self.state_of("m-link")["gaps"]))
+        time.sleep(0.2)
+        stl = self.state_of("m-link")
+        self.assertEqual(stl["lines_read_total"], lines_before)
+        self.assertNotIn("SECRET_LOG_CONTENT", (self.state / "monitors" / "m-link" / "state.json").read_text())
+        self.assertNotIn("SECRET_LOG_CONTENT", (self.state / "monitors" / "m-link" / "events.jsonl").read_text())
+        self.mon("stop", "m-link", "--wait", "5", "--json")
         # normal end marker -> automatic final report, daemon exits, cannot resume/ask
         log_end = self.case / "end.log"
         log_end.write_text("Time = 1.0\nSolving for p, Initial residual = 0.1, Final residual = 1e-4, No Iterations = 1\nEnd\n",

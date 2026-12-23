@@ -5219,7 +5219,33 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
     out = {"anomaly_events": [], "recovered_events": [], "gap_events": [],
            "lines_processed": 0, "bytes_processed": 0, "backlog_bytes": 0}
     try:
-        st = os.stat(source)
+        rp_now = os.path.realpath(source)
+        lst = os.lstat(source)
+    except FileNotFoundError:
+        rp_now = None
+        lst = None
+    except OSError as e:
+        fs["read_errors"] = int(fs.get("read_errors", 0)) + 1
+        gap = _monitor_append_gap(state, source, "log_stat_error",
+                                  f"cannot stat log: {type(e).__name__}: {e}")
+        out["gap_events"].append(gap)
+        return out
+    if (rp_now is not None and rp_now != source) or (lst is not None and stat.S_ISLNK(lst.st_mode)):
+        fs["read_errors"] = int(fs.get("read_errors", 0)) + 1
+        first_refusal = not fs.get("symlink_refused") or fs.get("exists")
+        fs["symlink_refused"] = True
+        fs["exists"] = False
+        if fs.get("missing_since") is None:
+            fs["missing_since"] = _monitor_iso(now)
+        if first_refusal:
+            gap = _monitor_append_gap(
+                state, source, "log_symlink_refused",
+                "log path resolves through a symlink or to a different target; refusing to read")
+            out["gap_events"].append(gap)
+        return out
+    fs["symlink_refused"] = False
+    try:
+        st = lst if lst is not None else os.stat(source)
     except FileNotFoundError:
         if fs.get("exists"):
             fs["exists"] = False
@@ -6600,8 +6626,7 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                     new_spec.get("end_patterns") or [MONITOR_END_PATTERN_DEFAULT],
                     "end_patterns")
                 now2 = _monitor_now()
-                state["next_check_at"] = min(float(state.get("next_check_at") or now2),
-                                             now2 + float(new_spec.get("interval_s") or 120.0))
+                state["next_check_at"] = now2
                 state["next_report_at"] = min(float(state.get("next_report_at") or now2),
                                               now2 + float(new_spec.get("report_interval_s") or 900.0))
                 changed = sorted(k for k in set(old_spec) | set(new_spec)
@@ -6659,6 +6684,14 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
 
 def _monitor_finalize(cfg, root, state, reason, final_status):
     now = _monitor_now()
+    if state.get("paused"):
+        dur = max(0.0, now - float(state.get("paused_at") or now))
+        state["paused_total_s"] = round(float(state.get("paused_total_s") or 0.0) + dur, 3)
+        if state.get("pauses"):
+            state["pauses"][-1]["resumed_at"] = _monitor_iso(now)
+            state["pauses"][-1]["duration_s"] = round(dur, 3)
+        state["paused"] = False
+        state["paused_at"] = None
     state["status"] = final_status
     state["final_reason"] = reason
     state["finished_at"] = _monitor_iso(now)
