@@ -1,0 +1,4 @@
+interface:
+  display_name: "Claude Worker"
+  short_description: "使用 DeepSeek 子代理并行分析源码、配置和日志"
+  default_prompt: "使用 $claude-worker 对指定目录执行只读分析，并返回带文件路径和行号的结论。"

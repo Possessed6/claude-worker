@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""claude-worker: delegate tasks to a headless Claude Code session (DeepSeek-backed).
+"""claude-worker: delegate tasks to a headless Claude Code session (read-only by default).
 
 Subcommands: run (default), resume, show, list, doctor.
-Python 3 standard library only.
+Python 3 standard library only (3.10+).
 """
 
 import argparse
+import contextlib
 import datetime
 import fcntl
+import fnmatch
 import glob
 import hashlib
 import html as html_mod
@@ -15,121 +17,470 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
+SKILL_PATHS = [
+    HOME / ".agents/skills/claude-worker/SKILL.md",
+    HOME / ".claude/skills/claude-worker/SKILL.md",
+]
+OPENAI_YAML_PATH = HOME / ".agents/skills/claude-worker/agents/openai.yaml"
+
+DEFAULT_DENY_PATHS = [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+    "~/.azure",
+    "~/.config/gcloud",
+    "~/.config/gh",
+    "~/.kube",
+    "~/.docker",
+    "~/.netrc",
+    "~/.git-credentials",
+    "~/.gitconfig",
+    "~/.config/git",
+    "~/.npmrc",
+    "~/.pypirc",
+    "~/.pgpass",
+    "~/.bash_history",
+    "~/.zsh_history",
+    "~/.claude",
+    "~/.config/claude-worker/sync.env",
+]
+
+DEFAULT_DENY_NAME_GLOBS = [
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+    "credentials", "credentials.json", "service-account*.json",
+]
 
 DEFAULT_CONFIG = {
-    "max_concurrent": 0,
-    "queue_timeout_s": 3600,
+    # concurrency / timeouts
+    "max_concurrent": 4,
+    "queue_timeout_s": 300,
     "allowed_roots": ["~"],
-    "total_timeout_s": 1800,
-    "stall_timeout_s": 600,
+    "total_timeout_s": 900,
+    "stall_timeout_s": 180,
+    # permissions / model
     "allow_write": False,
     "max_depth": 3,
     "binary": "",
     "default_model": "",
     "default_effort": "",
+    "default_budget_usd": 0,
+    "deny_paths": list(DEFAULT_DENY_PATHS),
+    "extra_deny_paths": [],
+    "deny_name_globs": list(DEFAULT_DENY_NAME_GLOBS),
+    # retention / log caps (MiB)
     "events_total_cap_mb": 1024,
     "transcripts_total_cap_mb": 256,
     "calls_index_cap_mb": 8,
     "session_events_cap_mb": 50,
     "transcript_max_mb": 4,
+    # truncation
     "event_str_max_chars": 16384,
     "event_line_max_kb": 64,
     "transcript_tool_result_max_kb": 32,
+    # privacy: default do not persist/display model internal reasoning
+    "log_thinking": False,
 }
+
+INT_KEYS = {
+    "max_concurrent", "max_depth", "event_str_max_chars",
+    "event_line_max_kb", "transcript_tool_result_max_kb",
+}
+NUM_KEYS = {
+    "queue_timeout_s", "total_timeout_s", "stall_timeout_s", "default_budget_usd",
+    "events_total_cap_mb", "transcripts_total_cap_mb", "calls_index_cap_mb",
+    "session_events_cap_mb", "transcript_max_mb",
+}
+BOOL_KEYS = {"allow_write", "log_thinking"}
+STR_KEYS = {"binary", "default_model", "default_effort"}
+PATH_LIST_KEYS = {"allowed_roots", "deny_paths", "extra_deny_paths"}
+LIST_STR_KEYS = {"deny_name_globs"}
+ALL_KEYS = INT_KEYS | NUM_KEYS | BOOL_KEYS | STR_KEYS | PATH_LIST_KEYS | LIST_STR_KEYS
 
 STRIP_ENV_EXACT = {"CLAUDECODE", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_EFFORT", "CLAUDE_PID"}
 STRIP_ENV_PREFIXES = ("CLAUDE_CODE_",)
 SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SID_ARG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+EFFORT_LEVELS = {"", "low", "medium", "high", "xhigh", "max"}
+
+SECRET_ENV_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
+TOKEN_PATTERNS = [
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"gho_[A-Za-z0-9]{20,}"),
+    re.compile(r"ghs_[A-Za-z0-9]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+]
+
+REQUIRED_CLI_FLAGS = [
+    "--print", "--output-format", "--resume", "--tools", "--permission-prompts",
+    "--strict-mcp-config", "--permission-mode", "--effort", "--no-session-persistence",
+    "--settings", "--include-partial-messages",
+]
 
 
 class WorkerError(Exception):
-    pass
+    def __init__(self, code="INTERNAL_ERROR", message="", exit_code=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        if exit_code is None:
+            exit_code = 1 if code in (
+                "TOTAL_TIMEOUT", "STALL_TIMEOUT", "MODEL_ERROR", "RESULT_MISMATCH",
+                "SESSION_ID_MISMATCH", "INTERRUPTED",
+            ) else (3 if code == "INTERNAL_ERROR" else 2)
+        self.exit_code = exit_code
+
+
+class Interrupted(Exception):
+    def __init__(self, signum):
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = signum
+
+
+def iso_now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------- config
 
+def _strip_inline_comment(line):
+    out = []
+    inq = None
+    esc = False
+    for ch in line:
+        if inq:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\" and inq == '"':
+                esc = True
+            elif ch == inq:
+                inq = None
+        else:
+            if ch in ('"', "'"):
+                inq = ch
+                out.append(ch)
+            elif ch == "#":
+                break
+            else:
+                out.append(ch)
+    if inq is not None:
+        raise ValueError("unterminated quoted string")
+    return "".join(out).strip()
+
+
 def _parse_scalar(raw):
-    raw = raw.strip()
-    if raw in ("true", "false"):
-        return raw == "true"
-    if re.fullmatch(r"-?\d+", raw):
-        return int(raw)
-    if re.fullmatch(r"-?\d+\.\d+", raw):
-        return float(raw)
-    if raw.startswith('"') and raw.endswith('"'):
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty value")
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", s):
+        return int(s)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
+        return float(s)
+    if s.startswith('"'):
+        if not s.endswith('"') or len(s) < 2:
+            raise ValueError("unterminated double-quoted string")
         try:
-            return json.loads(raw)
-        except Exception:
-            return raw[1:-1]
-    if raw.startswith("'") and raw.endswith("'"):
-        return raw[1:-1]
-    return raw
+            v = json.loads(s)
+        except Exception as e:
+            raise ValueError(f"invalid double-quoted string: {e}")
+        if not isinstance(v, str):
+            raise ValueError("expected string")
+        return v
+    if s.startswith("'"):
+        if not s.endswith("'") or len(s) < 2:
+            raise ValueError("unterminated single-quoted string")
+        return s[1:-1]
+    raise ValueError(f"unrecognized value {s!r} (strings need quotes, booleans are true/false)")
 
 
 def _parse_value(raw):
-    raw = raw.strip()
-    if raw.startswith("[") and raw.endswith("]"):
-        inner = raw[1:-1]
-        parts, cur, inq, qch = [], "", False, ""
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty value")
+    if s.startswith("["):
+        if not s.endswith("]"):
+            raise ValueError("unterminated array")
+        inner = s[1:-1]
+        parts = []
+        cur = []
+        inq = None
+        esc = False
+        seen_comma = False
         for ch in inner:
             if inq:
-                cur += ch
-                if ch == qch:
-                    inq = False
+                cur.append(ch)
+                if esc:
+                    esc = False
+                elif ch == "\\" and inq == '"':
+                    esc = True
+                elif ch == inq:
+                    inq = None
             elif ch in ('"', "'"):
-                inq = True
-                qch = ch
-                cur += ch
+                inq = ch
+                cur.append(ch)
             elif ch == ",":
-                if cur.strip():
-                    parts.append(cur.strip())
-                cur = ""
+                parts.append("".join(cur).strip())
+                cur = []
+                seen_comma = True
             else:
-                cur += ch
-        if cur.strip():
-            parts.append(cur.strip())
-        return [_parse_scalar(p) for p in parts]
-    return _parse_scalar(raw)
+                cur.append(ch)
+        if inq is not None:
+            raise ValueError("unterminated quoted string in array")
+        tail = "".join(cur).strip()
+        if tail:
+            parts.append(tail)
+        elif seen_comma:
+            pass  # allow trailing comma
+        vals = []
+        for p in parts:
+            if not p:
+                raise ValueError("empty element in array (stray comma)")
+            if p.startswith("[") or p.startswith("{"):
+                raise ValueError("nested arrays/tables are not supported")
+            vals.append(_parse_scalar(p))
+        return vals
+    if s.startswith("{"):
+        raise ValueError("tables/inline objects are not supported")
+    return _parse_scalar(s)
 
 
 def parse_config_text(text):
-    cfg = {}
-    for lineno, line in enumerate(text.splitlines(), 1):
-        s = line.strip()
-        if not s or s.startswith("#"):
+    values = {}
+    lines = {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        try:
+            s = _strip_inline_comment(raw)
+        except ValueError as e:
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: {e}")
+        if not s:
             continue
+        if s.startswith("["):
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: TOML tables are not supported; use flat key = value")
         if "=" not in s:
-            raise WorkerError(f"config line {lineno}: expected key = value")
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: expected key = value")
         key, _, val = s.partition("=")
         key = key.strip()
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            raise WorkerError(f"config line {lineno}: bad key {key!r}")
-        cfg[key] = _parse_value(val)
-    return cfg
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: invalid key {key!r}")
+        if key in values:
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: duplicate key {key!r} (first on line {lines[key]})")
+        try:
+            values[key] = _parse_value(val)
+        except ValueError as e:
+            raise WorkerError("INVALID_CONFIG", f"config line {lineno}: {key}: {e}")
+        lines[key] = lineno
+    return values, lines
 
 
-def load_config():
+def _validate_config_values(values, lines):
+    errors = []
+    for key, line in lines.items():
+        if key not in ALL_KEYS:
+            errors.append(f"line {line}: unknown key {key!r}")
+    for key, v in values.items():
+        line = lines.get(key, "?")
+        if key not in ALL_KEYS:
+            continue
+        if key in BOOL_KEYS:
+            if type(v) is not bool:
+                errors.append(f"line {line}: {key}: expected boolean true/false without quotes, got {type(v).__name__} {v!r}")
+        elif key in INT_KEYS:
+            if type(v) is not int:
+                errors.append(f"line {line}: {key}: expected integer, got {type(v).__name__} {v!r}")
+            elif key == "max_concurrent" and v < 0:
+                errors.append(f"line {line}: {key}: must be >= 0")
+            elif key == "max_depth" and v < 1:
+                errors.append(f"line {line}: {key}: must be >= 1")
+            elif key in ("event_str_max_chars", "event_line_max_kb", "transcript_tool_result_max_kb") and v < 1:
+                errors.append(f"line {line}: {key}: must be >= 1")
+        elif key in NUM_KEYS:
+            if type(v) not in (int, float):
+                errors.append(f"line {line}: {key}: expected number, got {type(v).__name__} {v!r}")
+            elif key == "default_budget_usd":
+                if v < 0:
+                    errors.append(f"line {line}: {key}: must be >= 0")
+            elif v <= 0:
+                errors.append(f"line {line}: {key}: must be > 0")
+        elif key in STR_KEYS:
+            if type(v) is not str:
+                errors.append(f"line {line}: {key}: expected string, got {type(v).__name__} {v!r}")
+            elif key == "default_effort" and v not in EFFORT_LEVELS:
+                errors.append(f"line {line}: {key}: invalid effort {v!r}; expected one of {sorted(EFFORT_LEVELS)}")
+        elif key in PATH_LIST_KEYS:
+            if type(v) is not list:
+                errors.append(f"line {line}: {key}: expected array of strings")
+            elif key != "extra_deny_paths" and not v:
+                errors.append(f"line {line}: {key}: must not be empty")
+            else:
+                for i, item in enumerate(v):
+                    if type(item) is not str or not item.strip():
+                        errors.append(f"line {line}: {key}[{i}]: expected non-empty string")
+                        continue
+                    if "\x00" in item:
+                        errors.append(f"line {line}: {key}[{i}]: NUL byte not allowed")
+                        continue
+                    exp = os.path.expanduser(item)
+                    if not os.path.isabs(exp):
+                        errors.append(f"line {line}: {key}[{i}]: path {item!r} is not absolute (use an absolute path or ~/...)")
+        elif key in LIST_STR_KEYS:
+            if type(v) is not list:
+                errors.append(f"line {line}: {key}: expected array of strings")
+            else:
+                for i, item in enumerate(v):
+                    if type(item) is not str or not item:
+                        errors.append(f"line {line}: {key}[{i}]: expected non-empty string")
+    if errors:
+        raise WorkerError("INVALID_CONFIG", "invalid config: " + "; ".join(errors))
+
+
+def load_config(config_path=None):
+    path = Path(config_path) if config_path else CONFIG_PATH
     cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.is_file():
-        cfg.update(parse_config_text(CONFIG_PATH.read_text(encoding="utf-8")))
+    cfg["deny_paths"] = list(DEFAULT_DENY_PATHS)
+    cfg["deny_name_globs"] = list(DEFAULT_DENY_NAME_GLOBS)
+    if path.exists():
+        if not path.is_file():
+            raise WorkerError("INVALID_CONFIG", f"config path is not a regular file: {path}")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise WorkerError("INVALID_CONFIG", f"cannot read config {path}: {e}")
+        values, lines = parse_config_text(text)
+        _validate_config_values(values, lines)
+        cfg.update(values)
     return cfg
 
+
+# ---------------------------------------------------------------- dirs / permissions
 
 def ensure_dirs():
-    for sub in ("", "events", "transcripts", "slots", "locks"):
-        (STATE_DIR / sub).mkdir(parents=True, exist_ok=True)
+    old = os.umask(0o077)
+    try:
+        for sub in ("", "events", "transcripts", "slots", "locks", "sessions"):
+            p = STATE_DIR / sub
+            p.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+    finally:
+        os.umask(old)
+
+
+def harden_state_tree():
+    """Tighten permissions of files/dirs claude-worker manages under STATE_DIR.
+
+    Never follows symlinks; refuses paths not owned by the current user.
+    """
+    if not STATE_DIR.exists():
+        return
+    uid = os.getuid()
+    root = os.path.realpath(str(STATE_DIR))
+    seen = set()
+
+    def walk(path):
+        if path in seen:
+            return
+        seen.add(path)
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            raise WorkerError("AUDIT_ERROR", f"cannot stat state path {path}: {e}")
+        if stat.S_ISLNK(st.st_mode):
+            raise WorkerError("AUDIT_ERROR", f"refusing to follow symlink in state directory: {path}")
+        if st.st_uid != uid:
+            raise WorkerError("AUDIT_ERROR", f"state path not owned by current user: {path}")
+        if stat.S_ISDIR(st.st_mode):
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                try:
+                    os.chmod(path, 0o700)
+                except OSError as e:
+                    raise WorkerError("AUDIT_ERROR", f"cannot chmod directory {path}: {e}")
+            try:
+                entries = list(os.scandir(path))
+            except OSError as e:
+                raise WorkerError("AUDIT_ERROR", f"cannot read state directory {path}: {e}")
+            for ent in entries:
+                walk(ent.path)
+        elif stat.S_ISREG(st.st_mode):
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                try:
+                    os.chmod(path, 0o600)
+                except OSError as e:
+                    raise WorkerError("AUDIT_ERROR", f"cannot chmod file {path}: {e}")
+        else:
+            raise WorkerError("AUDIT_ERROR", f"unexpected non-regular file in state directory: {path}")
+
+    walk(root)
+
+
+def check_state_permissions():
+    problems = []
+    if not STATE_DIR.exists():
+        return ["state directory does not exist"]
+    uid = os.getuid()
+    for dirpath, dirnames, filenames in os.walk(str(STATE_DIR), followlinks=False):
+        for name in list(dirnames):
+            p = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                problems.append(f"cannot stat {p}: {e}")
+                dirnames.remove(name)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                problems.append(f"symlink directory in state dir: {p}")
+                dirnames.remove(name)
+            elif st.st_uid != uid:
+                problems.append(f"not owned by user: {p}")
+        st = os.lstat(dirpath)
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_uid != uid:
+                problems.append(f"not owned by user: {dirpath}")
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                problems.append(f"directory mode {oct(stat.S_IMODE(st.st_mode))} too open: {dirpath}")
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                problems.append(f"cannot stat {p}: {e}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                problems.append(f"symlink in state dir: {p}")
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_uid != uid:
+                    problems.append(f"not owned by user: {p}")
+                if stat.S_IMODE(st.st_mode) & 0o077:
+                    problems.append(f"file mode {oct(stat.S_IMODE(st.st_mode))} too open: {p}")
+            else:
+                problems.append(f"unexpected file type in state dir: {p}")
+    return problems
 
 
 # ---------------------------------------------------------------- binary / env / cwd
@@ -139,7 +490,7 @@ def find_claude_binary(cfg):
     if pin:
         p = Path(os.path.expanduser(pin))
         if not (p.is_file() and os.access(p, os.X_OK)):
-            raise WorkerError(f"pinned claude binary not executable: {p}")
+            raise WorkerError("BINARY_NOT_FOUND", f"pinned claude binary not executable: {p}")
         return str(p)
     patterns = [
         str(HOME / ".vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"),
@@ -159,7 +510,7 @@ def find_claude_binary(cfg):
     which = shutil.which("claude")
     if which:
         return which
-    raise WorkerError("claude binary not found (checked VS Code extension dirs and PATH)")
+    raise WorkerError("BINARY_NOT_FOUND", "claude binary not found (checked VS Code extension dirs and PATH)")
 
 
 def build_env(cfg):
@@ -172,7 +523,7 @@ def build_env(cfg):
     except ValueError:
         depth = 0
     if depth >= int(cfg.get("max_depth", 3)):
-        raise WorkerError(f"nesting depth limit reached (depth={depth}, max={cfg.get('max_depth')})")
+        raise WorkerError("INVALID_CONFIG", f"nesting depth limit reached (depth={depth}, max={cfg.get('max_depth')})")
     env["CLAUDE_WORKER_DEPTH"] = str(depth + 1)
     return env
 
@@ -180,19 +531,189 @@ def build_env(cfg):
 def validate_cwd(cwd, cfg):
     if not cwd:
         cwd = os.getcwd()
+    if not isinstance(cwd, str) or "\x00" in cwd:
+        raise WorkerError("INVALID_CWD", "invalid cwd value")
     rp = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(rp):
-        raise WorkerError(f"cwd is not a directory: {rp}")
+        raise WorkerError("INVALID_CWD", f"cwd is not a directory: {rp}")
     roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
     for root in roots:
         if rp == root or rp.startswith(root + os.sep):
             return rp
-    raise WorkerError(f"cwd {rp} is outside allowed_roots {roots}")
+    raise WorkerError("CWD_NOT_ALLOWED", f"cwd {rp} is outside allowed_roots {roots}")
+
+
+# ---------------------------------------------------------------- redaction / guard
+
+def _secret_values():
+    vals = []
+    for k, v in os.environ.items():
+        if isinstance(v, str) and SECRET_ENV_RE.search(k) and len(v) >= 8:
+            vals.append(v)
+    return sorted(set(vals), key=len, reverse=True)
+
+
+def redact_text(text):
+    if not isinstance(text, str):
+        return text
+    out = text
+    for val in _secret_values():
+        if val in out:
+            out = out.replace(val, "[REDACTED]")
+    for pat in TOKEN_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def redact_obj(obj):
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: redact_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def deny_paths_all(cfg):
+    paths = []
+    for p in list(cfg.get("deny_paths") or []) + list(cfg.get("extra_deny_paths") or []):
+        paths.append(os.path.realpath(os.path.expanduser(str(p))))
+    paths.append(os.path.realpath(str(STATE_DIR)))
+    paths.append(os.path.realpath(str(HOME / ".local/state/claude-worker")))
+    paths.append(os.path.realpath(str(CONFIG_PATH.parent / "sync.env")))
+    return sorted(set(paths))
+
+
+def check_path_denied(path_str, cfg, cwd=None):
+    if not isinstance(path_str, str):
+        return None
+    if "\x00" in path_str:
+        return "path contains NUL byte"
+    p = path_str.strip()
+    if not p:
+        return None
+    if not os.path.isabs(p):
+        base = cwd or os.getcwd()
+        p = os.path.join(base, p)
+    norm = os.path.normpath(p)
+    rp = os.path.realpath(norm)
+    for d in deny_paths_all(cfg):
+        dd = d.rstrip(os.sep) or os.sep
+        if rp == d or rp.startswith(dd + os.sep) or norm == d or norm.startswith(dd + os.sep):
+            return f"path is under a sensitive location ({d})"
+    base = os.path.basename(rp)
+    for g in cfg.get("deny_name_globs") or []:
+        if fnmatch.fnmatchcase(base, g):
+            return f"file name matches sensitive pattern {g!r}"
+    return None
+
+
+def _deny_rule_paths(cfg):
+    rules = []
+    for d in deny_paths_all(cfg):
+        rel = d.lstrip("/")
+        rules.append(f"Read(//{rel})")
+        rules.append(f"Read(//{rel}/**)")
+    for g in cfg.get("deny_name_globs") or []:
+        rules.append(f"Read(//**/{g})")
+    seen = set()
+    out = []
+    for r in rules:
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def self_command_path():
+    try:
+        p = os.path.realpath(sys.argv[0])
+        if os.path.isfile(p):
+            return p
+    except Exception:
+        pass
+    return os.path.abspath(__file__)
+
+
+def build_guard_settings(cfg):
+    hook_cmd = f"{shlex.quote(self_command_path())} __guard"
+    settings = {
+        "permissions": {"deny": _deny_rule_paths(cfg)},
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Read|Glob|Grep|Edit|Write|NotebookEdit",
+                "hooks": [{
+                    "type": "command",
+                    "command": hook_cmd,
+                    "timeout": 30,
+                    "onFailure": "block",
+                }],
+            }]
+        },
+    }
+    return json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
+
+
+def cmd_guard():
+    """PreToolUse hook: enforce sensitive-path denylist for file tools."""
+    try:
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+    except Exception as e:
+        print(f"claude-worker guard: invalid hook input: {e}", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config()
+    except WorkerError as e:
+        print(f"claude-worker guard: config invalid, blocking: {e.message}", file=sys.stderr)
+        return 2
+    if not isinstance(data, dict):
+        return 0
+    tool = data.get("tool_name") or ""
+    ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
+    reason = None
+    if tool == "Glob":
+        pat = ti.get("pattern") or ""
+        if isinstance(pat, str):
+            if pat.startswith("/") or ".." in pat.replace("\\", "/").split("/"):
+                reason = "glob pattern may not traverse outside the working directory"
+            elif "\x00" in pat:
+                reason = "glob pattern contains NUL byte"
+        if reason is None:
+            path = ti.get("path") or cwd
+            reason = check_path_denied(path, cfg, cwd)
+    elif tool == "Grep":
+        path = ti.get("path") or cwd
+        reason = check_path_denied(path, cfg, cwd)
+    elif tool in ("Read", "Edit", "Write"):
+        p = ti.get("file_path") or ti.get("path")
+        if not isinstance(p, str) or not p.strip():
+            reason = "missing file_path in hook input (fail-closed)"
+        else:
+            reason = check_path_denied(p, cfg, cwd)
+    elif tool == "NotebookEdit":
+        p = ti.get("notebook_path")
+        if not isinstance(p, str) or not p.strip():
+            reason = "missing notebook_path in hook input (fail-closed)"
+        else:
+            reason = check_path_denied(p, cfg, cwd)
+    if reason:
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": f"claude-worker guard: {reason}",
+            }
+        }
+        print(json.dumps(out, ensure_ascii=False))
+    return 0
 
 
 # ---------------------------------------------------------------- locks
 
-def _try_flock(path, holder=None):
+def _try_flock(path, holder=None, code="SESSION_BUSY", what=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a+", encoding="utf-8")
     try:
@@ -201,7 +722,8 @@ def _try_flock(path, holder=None):
         f.seek(0)
         info = f.read(2000).strip()
         f.close()
-        raise WorkerError(f"lock busy: {path.name}" + (f" (holder: {info})" if info else ""))
+        label = what or path.name
+        raise WorkerError(code, f"lock busy: {label}" + (f" (holder: {info})" if info else ""))
     if holder is not None:
         f.seek(0)
         f.truncate()
@@ -213,30 +735,52 @@ def _try_flock(path, holder=None):
 def acquire_slot(cfg):
     n = int(cfg.get("max_concurrent", 0) or 0)
     if n <= 0:
-        return None
+        return None, 0.0
     slots_dir = STATE_DIR / "slots"
     slots_dir.mkdir(parents=True, exist_ok=True)
-    deadline = time.time() + float(cfg.get("queue_timeout_s", 3600))
+    deadline = time.monotonic() + float(cfg.get("queue_timeout_s", 300))
+    t0 = time.monotonic()
     while True:
         for i in range(n):
             p = slots_dir / f"slot-{i}.lock"
             f = open(p, "a+", encoding="utf-8")
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return f
+                return f, round(time.monotonic() - t0, 3)
             except BlockingIOError:
                 f.close()
-        if time.time() >= deadline:
-            raise WorkerError(f"busy: all {n} worker slots in use (waited {cfg.get('queue_timeout_s')}s)")
-        time.sleep(0.25)
+        if time.monotonic() >= deadline:
+            raise WorkerError("QUEUE_TIMEOUT", f"busy: all {n} worker slots in use (waited {cfg.get('queue_timeout_s')}s)")
+        time.sleep(0.1)
 
 
-# ---------------------------------------------------------------- retention
+# ---------------------------------------------------------------- retention / audit
 
 def _dir_files(d):
     if not d.is_dir():
         return []
-    return [p for p in d.iterdir() if p.is_file()]
+    return [p for p in d.iterdir() if p.is_file() and not p.is_symlink()]
+
+
+def _session_is_active(sid):
+    p = STATE_DIR / "locks" / f"session-{sid}.lock"
+    if not p.exists():
+        return False
+    try:
+        f = open(p, "a+", encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return True
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    f.close()
+    return False
 
 
 def prune_storage(cfg, current_sid=None):
@@ -259,7 +803,8 @@ def prune_storage(cfg, current_sid=None):
             m = SID_RE.search(p.name)
             sid = m.group(0) if m else "unknown-" + p.name
             groups.setdefault(sid, []).append(p)
-        items = [(sid, files) for sid, files in groups.items() if sid != current_sid]
+        items = [(sid, files) for sid, files in groups.items()
+                 if sid != current_sid and not _session_is_active(sid)]
         if not items:
             return
         items.sort(key=lambda kv: max(x.stat().st_mtime for x in kv[1]))
@@ -269,12 +814,9 @@ def prune_storage(cfg, current_sid=None):
                 p.unlink()
             except OSError:
                 pass
-        if len(items) == 1:
-            # deleted the only old group; loop once more to re-measure
-            continue
 
 
-def rotate_calls_index(cfg):
+def _rotate_calls_index_unlocked(cfg):
     idx = STATE_DIR / "calls.jsonl"
     cap = float(cfg.get("calls_index_cap_mb", 8)) * 1024 * 1024
     try:
@@ -283,8 +825,156 @@ def rotate_calls_index(cfg):
             if old.exists():
                 old.unlink()
             idx.replace(old)
+            try:
+                os.chmod(old, 0o600)
+            except OSError:
+                pass
     except OSError:
         pass
+
+
+def append_call_record(cfg, rec):
+    ensure_dirs()
+    lock_path = STATE_DIR / "calls.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            _rotate_calls_index_unlocked(cfg)
+            idx = STATE_DIR / "calls.jsonl"
+            data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+            fd = os.open(str(idx), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(idx, 0o600)
+            except OSError:
+                pass
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def read_call_records():
+    idx = STATE_DIR / "calls.jsonl"
+    if not idx.is_file():
+        return []
+    out = []
+    for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+# ---------------------------------------------------------------- session metadata
+
+def session_meta_path(sid):
+    return STATE_DIR / "sessions" / f"{sid}.json"
+
+
+def load_session_meta(sid):
+    p = session_meta_path(sid)
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("original_cwd"), str):
+        return data
+    return None
+
+
+def save_session_meta(sid, original_cwd, model=None, call_id=None):
+    if not sid:
+        return
+    ensure_dirs()
+    d = STATE_DIR / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    existing = load_session_meta(sid) or {}
+    created = existing.get("created") or iso_now()
+    call_ids = list(existing.get("call_ids") or [])
+    if call_id and call_id not in call_ids:
+        call_ids.append(call_id)
+    meta = {
+        "session_id": sid,
+        "original_cwd": existing.get("original_cwd") or original_cwd,
+        "created": created,
+        "updated": iso_now(),
+        "model": model or existing.get("model"),
+        "call_ids": call_ids,
+    }
+    fd, tmp = tempfile.mkstemp(prefix=".meta-", dir=str(d))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False)
+        os.replace(tmp, str(session_meta_path(sid)))
+        os.chmod(session_meta_path(sid), 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def first_cwd_from_events(sid):
+    p = STATE_DIR / "events" / f"{sid}.jsonl"
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "system" and msg.get("subtype") == "init":
+                    cwd = msg.get("cwd")
+                    if isinstance(cwd, str) and cwd:
+                        return cwd
+                    return None
+    except OSError:
+        return None
+    return None
+
+
+def cwd_from_calls(sid):
+    recs = [r for r in read_call_records() if r.get("session_id") == sid and isinstance(r.get("cwd"), str)]
+    for r in recs:
+        if r.get("resume_of") in (None, "", False):
+            return r["cwd"]
+    if recs:
+        return recs[0]["cwd"]
+    return None
+
+
+def resolve_session_cwd(sid):
+    meta = load_session_meta(sid)
+    if meta and meta.get("original_cwd"):
+        return meta["original_cwd"], "session_meta"
+    cwd = first_cwd_from_events(sid)
+    if cwd:
+        return cwd, "events_init"
+    cwd = cwd_from_calls(sid)
+    if cwd:
+        return cwd, "calls_index"
+    return None, None
 
 
 # ---------------------------------------------------------------- event processing
@@ -298,6 +988,16 @@ def truncate_text(s, max_chars):
     tail = max(0, max_chars - head)
     removed = len(s) - head - tail
     return s[:head] + f"\n…[truncated {removed} chars]…\n" + (s[-tail:] if tail else "")
+
+
+def truncate_obj(obj, max_chars):
+    if isinstance(obj, str):
+        return truncate_text(obj, max_chars)
+    if isinstance(obj, list):
+        return [truncate_obj(x, max_chars) for x in obj]
+    if isinstance(obj, dict):
+        return {k: truncate_obj(v, max_chars) for k, v in obj.items()}
+    return obj
 
 
 def format_usage(usage):
@@ -320,21 +1020,31 @@ def format_usage(usage):
     return " ".join(parts) if parts else json.dumps(usage, ensure_ascii=False)
 
 
-def truncate_obj(obj, max_chars):
-    if isinstance(obj, str):
-        return truncate_text(obj, max_chars)
+def strip_thinking(obj, keep=False):
+    if keep:
+        return obj
     if isinstance(obj, list):
-        return [truncate_obj(x, max_chars) for x in obj]
+        return [strip_thinking(x, keep) for x in obj]
     if isinstance(obj, dict):
-        return {k: truncate_obj(v, max_chars) for k, v in obj.items()}
+        if obj.get("type") == "thinking":
+            return {"type": "thinking", "omitted": True}
+        out = {}
+        for k, v in obj.items():
+            if k == "thinking_display" and isinstance(v, str):
+                out[k] = "[thinking omitted]" if v else v
+            else:
+                out[k] = strip_thinking(v, keep)
+        return out
     return obj
 
 
 def prepare_event_line(msg, cfg):
-    max_chars = int(cfg.get("event_str_max_chars", 16384))
-    line_max = int(cfg.get("event_line_max_kb", 64)) * 1024
-    obj = truncate_obj(msg, max_chars)
+    keep_think = bool(cfg.get("log_thinking"))
+    obj = strip_thinking(msg, keep_think)
+    obj = redact_obj(obj)
+    obj = truncate_obj(obj, int(cfg.get("event_str_max_chars", 16384)))
     line = json.dumps(obj, ensure_ascii=False)
+    line_max = int(cfg.get("event_line_max_kb", 64)) * 1024
     if len(line.encode("utf-8")) > line_max:
         synth = {
             "type": "event_truncated",
@@ -342,12 +1052,12 @@ def prepare_event_line(msg, cfg):
             "original_bytes": len(json.dumps(msg, ensure_ascii=False).encode("utf-8")),
             "preview": line[:2000],
         }
-        line = json.dumps(synth, ensure_ascii=False)
+        line = json.dumps(redact_obj(synth), ensure_ascii=False)
     return line
 
 
 class EventWriter:
-    def __init__(self, cfg, sid=None):
+    def __init__(self, cfg, sid=None, call_id=None):
         self.cfg = cfg
         self.sid = None
         self.pending = []
@@ -356,35 +1066,65 @@ class EventWriter:
         self.cap = float(cfg.get("session_events_cap_mb", 50)) * 1024 * 1024
         self.size = 0
         self.stopped = False
+        self.truncated = False
+        self.call_id = call_id
+        self.last_error = None
         if sid:
             self._open(sid)
 
     def _open(self, sid):
         self.sid = sid
         self.path = STATE_DIR / "events" / f"{sid}.jsonl"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self.size = self.path.stat().st_size
-        except OSError:
-            self.size = 0
-        self.fh = open(self.path, "a", encoding="utf-8")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self.last_error = str(e)
+            return
+        try:
+            self.size = self.path.stat().st_size if self.path.exists() else 0
+            self.fh = open(self.path, "a", encoding="utf-8")
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        except OSError as e:
+            self.last_error = str(e)
+            self.fh = None
+            return
         if self.size >= self.cap:
             self.stopped = True
+            self.truncated = True
         pending, self.pending = self.pending, []
         for line in pending:
             self._write_line(line)
 
     def _write_line(self, line):
-        if self.stopped or self.fh is None:
+        if self.fh is None or self.stopped or self.truncated:
             return False
         b = len(line.encode("utf-8")) + 1
         if self.size + b > self.cap:
             self.stopped = True
+            self.truncated = True
+            marker = json.dumps({
+                "type": "event_log_truncated",
+                "cap_bytes": int(self.cap),
+                "call_id": self.call_id,
+            }, ensure_ascii=False) + "\n"
+            try:
+                self.fh.write(marker)
+                self.fh.flush()
+                os.chmod(self.path, 0o600)
+            except OSError as e:
+                self.last_error = str(e)
             return False
-        self.fh.write(line + "\n")
-        self.fh.flush()
-        self.size += b
-        return True
+        try:
+            self.fh.write(line + "\n")
+            self.fh.flush()
+            self.size += b
+            return True
+        except OSError as e:
+            self.last_error = str(e)
+            return False
 
     def write(self, line, sid_hint=None):
         if sid_hint and self.sid is None:
@@ -400,12 +1140,13 @@ class EventWriter:
         if self.fh is not None:
             try:
                 self.fh.close()
-            except OSError:
-                pass
+            except OSError as e:
+                self.last_error = str(e)
             self.fh = None
 
 
 def extract_display(msg, cfg):
+    keep_think = bool(cfg.get("log_thinking"))
     t = msg.get("type")
     items = []
     if t == "system":
@@ -427,7 +1168,8 @@ def extract_display(msg, cfg):
             if bt == "text":
                 items.append({"kind": "text", "role": "assistant", "text": b.get("text", "")})
             elif bt == "thinking":
-                items.append({"kind": "thinking", "text": b.get("thinking") or b.get("text") or ""})
+                if keep_think:
+                    items.append({"kind": "thinking", "text": b.get("thinking") or b.get("text") or ""})
             elif bt == "tool_use":
                 items.append({"kind": "tool_use", "title": str(b.get("name", "tool")),
                               "text": json.dumps(b.get("input", {}), ensure_ascii=False, indent=2)})
@@ -484,7 +1226,7 @@ HTML_CSS = """
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "PingFang SC", sans-serif; margin: 0; padding: 0 0 40px; background: #f6f7f9; color: #1d1f23; line-height: 1.5; }
 header { background: #fff; border-bottom: 1px solid #e3e6ea; padding: 16px 24px; }
 h1 { font-size: 17px; margin: 0 0 8px; }
-h2 { font-size: 15px; margin: 0 0 8px; }
+h2 { font-size: 15px; margin: 0 8px; }
 main { max-width: 1100px; margin: 0 auto; padding: 16px 24px; }
 table.meta { border-collapse: collapse; font-size: 13px; }
 table.meta td { padding: 2px 12px 2px 0; vertical-align: top; word-break: break-all; }
@@ -538,40 +1280,45 @@ def render_html(meta_rows, items, cfg):
 
     head = ("<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\n"
             "<title>claude-worker 调用记录</title>\n"
             f"<style>{HTML_CSS}</style>\n</head>\n<body>\n<header>\n<h1>claude-worker 调用记录</h1>\n"
             "<table class=\"meta\">\n")
-    rows = "".join(f"<tr><td class='k'>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in meta_rows)
+    rows = "".join(f"<tr><td class='k'>{esc(k)}</td><td>{esc(redact_text(v))}</td></tr>"
+                   for k, v in meta_rows)
     add(head + rows + "</table>\n</header>\n<main>\n")
     result_texts = {str(it.get("text", "")).strip() for it in items
                     if it.get("kind") == "result" and it.get("text")}
     for it in items:
         kind = it.get("kind")
         if kind == "meta":
-            s = f"<div class='meta-line'>{esc(it.get('text',''))}</div>\n"
+            s = f"<div class='meta-line'>{esc(redact_text(it.get('text', '')))}</div>\n"
         elif kind == "text":
             role = it.get("role", "message")
-            if role == "assistant" and str(it.get("text", "")).strip() in result_texts:
-                continue  # same text is already shown in the final-report box
+            txt = str(it.get("text", ""))
+            if role == "assistant" and txt.strip() in result_texts:
+                continue
             role_cn = {"assistant": "助手", "user": "用户"}.get(role, role)
             s = (f"<div class='msg {esc(role)}'><div class='role'>{esc(role_cn)}</div>"
-                 f"<pre>{esc(it.get('text',''))}</pre></div>\n")
+                 f"<pre>{esc(redact_text(txt))}</pre></div>\n")
         elif kind == "thinking":
+            if not cfg.get("log_thinking"):
+                continue
             s = (f"<details class='thinking'><summary>思考过程</summary>"
-                 f"<pre>{esc(truncate_text(it.get('text',''), 20000))}</pre></details>\n")
+                 f"<pre>{esc(redact_text(truncate_text(it.get('text', ''), 20000)))}</pre></details>\n")
         elif kind == "tool_use":
-            s = (f"<details class='tool_use'><summary>工具调用：{esc(it.get('title',''))}</summary>"
-                 f"<pre>{esc(truncate_text(it.get('text',''), 8000))}</pre></details>\n")
+            s = (f"<details class='tool_use'><summary>工具调用：{esc(it.get('title', ''))}</summary>"
+                 f"<pre>{esc(redact_text(truncate_text(it.get('text', ''), 8000)))}</pre></details>\n")
         elif kind == "tool_result":
             cls = "tool_result err" if it.get("is_error") else "tool_result"
             tag = "（出错）" if it.get("is_error") else ""
             s = (f"<details class='{cls}'><summary>工具结果{tag}</summary>"
-                 f"<pre>{esc(truncate_text(it.get('text',''), tool_max))}</pre></details>\n")
+                 f"<pre>{esc(redact_text(truncate_text(it.get('text', ''), tool_max)))}</pre></details>\n")
         elif kind == "result":
             cls = "final err" if it.get("is_error") else "final"
             s = (f"<div class='{cls}'><h2>最终汇报</h2>"
-                 f"<div class='meta-line'>{esc(it.get('meta',''))}</div>"
-                 f"<pre>{esc(it.get('text',''))}</pre></div>\n")
+                 f"<div class='meta-line'>{esc(it.get('meta', ''))}</div>"
+                 f"<pre>{esc(redact_text(it.get('text', '')))}</pre></div>\n")
         else:
             continue
         if not add(s):
@@ -590,7 +1337,8 @@ def build_cmd(binary, task, cfg, readonly, resume_sid=None, model=None, effort=N
            "--verbose",
            "--include-partial-messages",
            "--permission-prompts", "none",
-           "--strict-mcp-config"]
+           "--strict-mcp-config",
+           "--settings", build_guard_settings(cfg)]
     if readonly:
         cmd += ["--tools", "Read,Grep,Glob"]
     else:
@@ -606,431 +1354,922 @@ def build_cmd(binary, task, cfg, readonly, resume_sid=None, model=None, effort=N
     return cmd
 
 
-def do_call(args, cfg, task, resume_sid=None):
-    ensure_dirs()
-    if resume_sid and not re.fullmatch(r"[A-Za-z0-9._:-]+", resume_sid):
-        raise WorkerError(f"invalid session id: {resume_sid!r}")
-    cwd = validate_cwd(getattr(args, "cwd", None), cfg)
-    readonly = not bool(getattr(args, "write", False))
-    if not readonly and not bool(cfg.get("allow_write", False)):
-        raise WorkerError("writable mode requested but allow_write=false in config")
-    binary = find_claude_binary(cfg)
-    env = build_env(cfg)
-    model = getattr(args, "model", None) or str(cfg.get("default_model") or "") or None
-    effort = getattr(args, "effort", None) or str(cfg.get("default_effort") or "") or None
-    budget = getattr(args, "budget", None)
-    total_timeout = float(getattr(args, "timeout", None) or cfg.get("total_timeout_s", 1800))
-    stall_timeout = float(getattr(args, "stall_timeout", None) or cfg.get("stall_timeout_s", 600))
-    caller = getattr(args, "caller", None) or os.environ.get("CLAUDE_WORKER_CALLER") or "unknown"
+def make_payload(**over):
+    base = {
+        "ok": False,
+        "is_error": True,
+        "result": "",
+        "error": None,
+        "error_code": None,
+        "session_id": None,
+        "call_id": None,
+        "cwd": None,
+        "original_cwd": None,
+        "resumed": False,
+        "resume_of": None,
+        "model": None,
+        "duration_s": 0,
+        "queue_duration_s": 0,
+        "usage": None,
+        "total_cost_usd": None,
+        "estimated_cost_usd": None,
+        "num_turns": None,
+        "transcript": None,
+        "events": None,
+        "timeout": None,
+        "exit_code": None,
+        "audit_ok": True,
+        "audit_error": None,
+    }
+    base.update(over)
+    return base
 
-    held = []
-    if not readonly:
-        cwd_hash = hashlib.sha1(cwd.encode()).hexdigest()[:16]
-        holder = {"pid": os.getpid(), "caller": caller, "cwd": cwd,
-                  "task": truncate_text(str(task), 200),
-                  "since": datetime.datetime.now().isoformat(timespec="seconds")}
-        held.append(_try_flock(STATE_DIR / "locks" / f"write-{cwd_hash}.lock", holder))
-    if resume_sid:
-        held.append(_try_flock(STATE_DIR / "locks" / f"session-{resume_sid}.lock",
-                               {"pid": os.getpid(), "caller": caller,
-                                "task": truncate_text(str(task), 200)}))
-    slot = acquire_slot(cfg)
-    if slot is not None:
-        held.append(slot)
 
-    start_ts = time.time()
-    start_iso = datetime.datetime.now().isoformat(timespec="seconds")
-    prune_storage(cfg, current_sid=resume_sid)
+def is_progress_event(msg):
+    if not isinstance(msg, dict):
+        return True
+    t = msg.get("type")
+    if t in ("assistant", "user", "result"):
+        return True
+    if t == "system":
+        return msg.get("subtype") == "init"
+    if t == "stream_event":
+        ev = msg.get("event") or {}
+        et = ev.get("type")
+        if et == "content_block_delta":
+            d = ev.get("delta") or {}
+            return d.get("type") in ("text_delta", "thinking_delta", "input_json_delta")
+        return False
+    return False
 
-    cmd = build_cmd(binary, task, cfg, readonly, resume_sid=resume_sid,
-                    model=model, effort=effort, budget=budget)
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True)
-    q = queue.Queue()
-    stderr_chunks = []
-    stderr_size = [0]
 
-    def stdout_reader():
-        try:
-            for line in iter(proc.stdout.readline, b""):
-                q.put(("out", line))
-        except Exception as e:
-            q.put(("err", repr(e)))
-        finally:
-            q.put(("eof", None))
-
-    def stderr_reader():
-        try:
-            while True:
-                chunk = proc.stderr.read(4096)
-                if not chunk:
-                    break
-                if stderr_size[0] < 65536:
-                    stderr_chunks.append(chunk)
-                    stderr_size[0] += len(chunk)
-        except Exception:
-            pass
-
-    threading.Thread(target=stdout_reader, daemon=True).start()
-    threading.Thread(target=stderr_reader, daemon=True).start()
-
-    event_writer = EventWriter(cfg, sid=resume_sid)
-    display_items = []
-    sid = resume_sid
-    model_seen = None
-    result_text = None
-    is_error = False
-    usage = None
-    total_cost = None
-    num_turns = None
-    saw_result = False
-    timeout_reason = None
-    last_activity = time.time()
-
-    def handle_msg(msg):
-        nonlocal sid, model_seen, result_text, is_error, usage, total_cost, num_turns, saw_result
-        if not isinstance(msg, dict):
-            return
-        m_sid = msg.get("session_id") or msg.get("sessionId")
-        if m_sid and not sid:
-            sid = str(m_sid)
-        if msg.get("type") == "system" and msg.get("subtype") == "init":
-            model_seen = msg.get("model") or model_seen
-        if msg.get("type") == "result":
-            saw_result = True
-            r = msg.get("result")
-            if isinstance(r, str):
-                result_text = r
-            if msg.get("usage") is not None:
-                usage = msg.get("usage")
-            if msg.get("total_cost_usd") is not None:
-                total_cost = msg.get("total_cost_usd")
-            if msg.get("num_turns") is not None:
-                num_turns = msg.get("num_turns")
-            is_error = bool(msg.get("is_error"))
-        for it in extract_display(msg, cfg):
-            display_items.append(it)
-
-    while True:
-        now = time.time()
-        if now - start_ts >= total_timeout:
-            timeout_reason = "total"
-            break
-        if now - last_activity >= stall_timeout:
-            timeout_reason = "stall"
-            break
-        wait = min(total_timeout - (now - start_ts), stall_timeout - (now - last_activity), 1.0)
-        try:
-            kind, payload = q.get(timeout=max(0.05, wait))
-        except queue.Empty:
-            continue
-        if kind == "out":
-            last_activity = time.time()
-            line = payload.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                event_writer.write(json.dumps({"type": "raw_stdout",
-                                               "text": truncate_text(line, 4000)},
-                                              ensure_ascii=False), sid_hint=sid)
-                continue
-            if isinstance(msg, dict) and (
-                msg.get("type") == "stream_event"
-                or (msg.get("type") == "system"
-                    and msg.get("subtype") in ("thinking_tokens", "status"))
-            ):
-                continue  # heartbeat only; not logged
-            ev_line = prepare_event_line(msg, cfg)
-            hint = sid or (msg.get("session_id") if isinstance(msg, dict) else None)
-            event_writer.write(ev_line, sid_hint=hint)
-            handle_msg(msg)
-        elif kind == "eof":
-            break
-
-    if timeout_reason:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-    else:
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+def _terminate_group(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+    except Exception:
+        pass
 
-    exit_code = proc.returncode
-    event_writer.close(fallback_sid=sid)
-    events_path = event_writer.path
-    stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
-    duration_s = round(time.time() - start_ts, 2)
 
-    ok = (timeout_reason is None) and (exit_code == 0) and (not is_error) and saw_result
-    error_msg = None
-    if timeout_reason:
-        error_msg = f"timeout ({timeout_reason}) after {duration_s}s"
-    elif not saw_result:
-        error_msg = f"worker exited without a result event (exit={exit_code})"
-    elif exit_code != 0 or is_error:
-        error_msg = result_text or stderr_text[-1000:] or f"worker failed (exit={exit_code})"
+def out_payload_exit(error_code):
+    if error_code in ("TOTAL_TIMEOUT", "STALL_TIMEOUT", "MODEL_ERROR",
+                      "RESULT_MISMATCH", "SESSION_ID_MISMATCH", "INTERRUPTED"):
+        return 1
+    if error_code == "INTERNAL_ERROR":
+        return 3
+    return 2
 
-    html_path = None
-    if display_items or saw_result:
-        ts = datetime.datetime.fromtimestamp(start_ts).strftime("%Y%m%d-%H%M%S")
-        html_path = STATE_DIR / "transcripts" / f"{ts}-{sid or 'unknown'}.html"
+
+def do_call(args, cfg, task, resume_sid=None):
+    ensure_dirs()
+    harden_state_tree()
+
+    if resume_sid is not None:
+        if not isinstance(resume_sid, str) or not SID_ARG_RE.fullmatch(resume_sid) or ".." in resume_sid:
+            raise WorkerError("INVALID_SESSION", f"invalid session id: {resume_sid!r}")
+
+    call_id = uuid.uuid4().hex[:16]
+    explicit_cwd = getattr(args, "cwd", None)
+    if resume_sid:
+        if explicit_cwd:
+            cwd = validate_cwd(explicit_cwd, cfg)
+            orig, _src = resolve_session_cwd(resume_sid)
+            original_cwd = os.path.realpath(os.path.expanduser(orig)) if orig else cwd
+        else:
+            found, _src = resolve_session_cwd(resume_sid)
+            if found is None:
+                raise WorkerError(
+                    "INVALID_CWD",
+                    f"cannot determine original working directory for session {resume_sid}; "
+                    "pass --cwd explicitly")
+            cwd = validate_cwd(found, cfg)
+            original_cwd = cwd
+    else:
+        cwd = validate_cwd(explicit_cwd, cfg)
+        original_cwd = cwd
+
+    readonly = not bool(getattr(args, "write", False))
+    if not readonly:
+        if cfg.get("allow_write") is not True:
+            raise WorkerError("WRITE_DISABLED", "writable mode requested but allow_write=false in config")
+
+    if not isinstance(task, str) or not task.strip():
+        raise WorkerError("INVALID_ARGS", "no task given")
+    binary = find_claude_binary(cfg)
+    env = build_env(cfg)
+    model = getattr(args, "model", None) or str(cfg.get("default_model") or "") or None
+    effort = getattr(args, "effort", None) or str(cfg.get("default_effort") or "") or None
+    budget = getattr(args, "budget", None)
+    if budget is None:
+        db = cfg.get("default_budget_usd") or 0
+        budget = db if (isinstance(db, (int, float)) and db > 0) else None
+    total_timeout = float(getattr(args, "timeout", None) or cfg.get("total_timeout_s", 900))
+    stall_timeout = float(getattr(args, "stall_timeout", None) or cfg.get("stall_timeout_s", 180))
+    caller = str(getattr(args, "caller", None) or os.environ.get("CLAUDE_WORKER_CALLER") or "unknown")
+
+    old_handlers = {}
+
+    def _sig_handler(signum, frame):
+        raise Interrupted(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            old_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _sig_handler)
+        except Exception:
+            pass
+
+    stack = contextlib.ExitStack()
+    proc = None
+    t_start = time.monotonic()
+    queue_duration_s = 0.0
+    try:
+        if not readonly:
+            cwd_hash = hashlib.sha1(cwd.encode()).hexdigest()[:16]
+            holder = {"pid": os.getpid(), "caller": caller, "cwd": cwd,
+                      "task": truncate_text(redact_text(str(task)), 200), "call_id": call_id,
+                      "since": iso_now()}
+            stack.enter_context(_try_flock(STATE_DIR / "locks" / f"write-{cwd_hash}.lock",
+                                           holder, code="WRITE_LOCK_BUSY", what="cwd write lock"))
+        if resume_sid:
+            stack.enter_context(_try_flock(
+                STATE_DIR / "locks" / f"session-{resume_sid}.lock",
+                {"pid": os.getpid(), "caller": caller,
+                 "task": truncate_text(redact_text(str(task)), 200),
+                 "call_id": call_id, "since": iso_now()},
+                code="SESSION_BUSY", what=f"session {resume_sid}"))
+
+        slot, qdur = acquire_slot(cfg)
+        queue_duration_s = qdur
+        if slot is not None:
+            stack.callback(slot.close)
+
+        prune_storage(cfg, current_sid=resume_sid)
+
+        cmd = build_cmd(binary, task, cfg, readonly, resume_sid=resume_sid,
+                        model=model, effort=effort, budget=budget)
+        t_run_start = time.monotonic()
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+
+        q = queue.Queue(maxsize=512)
+        stderr_chunks = []
+        stderr_size = [0]
+
+        def stdout_reader():
+            try:
+                for line in iter(proc.stdout.readline, b""):
+                    while True:
+                        try:
+                            q.put(("out", line), timeout=0.5)
+                            break
+                        except queue.Full:
+                            if proc.poll() is not None:
+                                break
+            except Exception as e:
+                try:
+                    q.put(("err", repr(e)), timeout=0.5)
+                except Exception:
+                    pass
+            finally:
+                try:
+                    q.put(("eof", None), timeout=1)
+                except Exception:
+                    pass
+
+        def stderr_reader():
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if stderr_size[0] < 65536:
+                        stderr_chunks.append(chunk)
+                        stderr_size[0] += len(chunk)
+            except Exception:
+                pass
+
+        threading.Thread(target=stdout_reader, daemon=True).start()
+        threading.Thread(target=stderr_reader, daemon=True).start()
+
+        event_writer = EventWriter(cfg, sid=resume_sid, call_id=call_id)
+        display_items = []
+        display_chars = [0]
+        display_cap_chars = max(4 * 1024 * 1024, int(float(cfg.get("transcript_max_mb", 4)) * 1024 * 1024 * 2))
+        audit_warnings = []
+        display_truncated = [False]
+
+        sid = resume_sid
+        actual_sid = None
+        session_locked = [False]
+        model_seen = None
+        result_text = None
+        is_error = False
+        usage = None
+        total_cost = None
+        num_turns = None
+        saw_result = False
+        last_progress = time.monotonic()
+
+        def handle_msg(msg):
+            nonlocal sid, actual_sid, model_seen, result_text, is_error, usage, total_cost, num_turns, saw_result
+            if not isinstance(msg, dict):
+                return
+            m_sid = msg.get("session_id") or msg.get("sessionId")
+            if m_sid and not actual_sid:
+                actual_sid = str(m_sid)
+                if not sid:
+                    sid = actual_sid
+            if actual_sid and not session_locked[0] and actual_sid != (resume_sid or ""):
+                lock_path = STATE_DIR / "locks" / f"session-{actual_sid}.lock"
+                try:
+                    lf = open(lock_path, "a+", encoding="utf-8")
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lf.seek(0)
+                        lf.truncate()
+                        lf.write(json.dumps({"pid": os.getpid(), "caller": caller,
+                                             "task": truncate_text(redact_text(str(task)), 200),
+                                             "call_id": call_id, "since": iso_now()},
+                                            ensure_ascii=False))
+                        lf.flush()
+                        stack.callback(lf.close)
+                        session_locked[0] = True
+                    except BlockingIOError:
+                        lf.close()
+                except OSError:
+                    pass
+            if msg.get("type") == "system" and msg.get("subtype") == "init":
+                model_seen = msg.get("model") or model_seen
+            if msg.get("type") == "result":
+                saw_result = True
+                r = msg.get("result")
+                if isinstance(r, str):
+                    result_text = r
+                if msg.get("usage") is not None:
+                    usage = msg.get("usage")
+                if msg.get("total_cost_usd") is not None:
+                    total_cost = msg.get("total_cost_usd")
+                if msg.get("num_turns") is not None:
+                    num_turns = msg.get("num_turns")
+                is_error = bool(msg.get("is_error"))
+            for it in extract_display(msg, cfg):
+                s = json.dumps(it, ensure_ascii=False)
+                if display_chars[0] + len(s) > display_cap_chars:
+                    display_truncated[0] = True
+                    continue
+                display_chars[0] += len(s)
+                display_items.append(it)
+
+        timeout_reason = None
+        while True:
+            now = time.monotonic()
+            if now - t_run_start >= total_timeout:
+                timeout_reason = "total"
+                break
+            if now - last_progress >= stall_timeout:
+                timeout_reason = "stall"
+                break
+            wait = min(total_timeout - (now - t_run_start),
+                       stall_timeout - (now - last_progress), 0.5)
+            try:
+                kind, payload = q.get(timeout=max(0.05, wait))
+            except queue.Empty:
+                continue
+            if kind == "out":
+                line = payload.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    event_writer.write(json.dumps({"type": "raw_stdout",
+                                                   "text": truncate_text(redact_text(line), 4000)},
+                                                  ensure_ascii=False), sid_hint=sid)
+                    last_progress = time.monotonic()
+                    continue
+                if isinstance(msg, dict) and (
+                    msg.get("type") == "stream_event"
+                    or (msg.get("type") == "system"
+                        and msg.get("subtype") in ("thinking_tokens", "status"))
+                ):
+                    if is_progress_event(msg):
+                        last_progress = time.monotonic()
+                    continue  # heartbeat only; not logged
+                if is_progress_event(msg):
+                    last_progress = time.monotonic()
+                ev_line = prepare_event_line(msg, cfg)
+                hint = sid or (msg.get("session_id") if isinstance(msg, dict) else None)
+                event_writer.write(ev_line, sid_hint=hint)
+                handle_msg(msg)
+            elif kind == "eof":
+                break
+
+        if timeout_reason:
+            _terminate_group(proc)
+        else:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _terminate_group(proc)
+
+        exit_code = proc.returncode
+        effective_sid = actual_sid or sid
+        event_writer.close(fallback_sid=effective_sid)
+        events_path = event_writer.path
+        if event_writer.last_error:
+            audit_warnings.append(f"events writer error: {event_writer.last_error}")
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
+        duration_s = round(time.monotonic() - t_run_start, 3)
+
+        session_mismatch = bool(resume_sid and actual_sid and actual_sid != resume_sid)
+        result_missing = not saw_result
+
+        ok = (timeout_reason is None) and (exit_code == 0) and (not is_error) and saw_result and (not session_mismatch)
+        error_msg = None
+        error_code = None
+        if timeout_reason == "total":
+            error_code, error_msg = "TOTAL_TIMEOUT", f"timeout (total) after {duration_s}s"
+        elif timeout_reason == "stall":
+            error_code, error_msg = "STALL_TIMEOUT", f"timeout (stall) after {duration_s}s without progress"
+        elif session_mismatch:
+            error_code, error_msg = "SESSION_ID_MISMATCH", \
+                f"session id mismatch: requested {resume_sid}, actual {actual_sid}"
+        elif result_missing:
+            error_code, error_msg = "RESULT_MISMATCH", \
+                f"worker exited without a result event (exit={exit_code})"
+        elif exit_code != 0 or is_error:
+            error_code, error_msg = "MODEL_ERROR", \
+                result_text or stderr_text[-1000:] or f"worker failed (exit={exit_code})"
+        if error_msg:
+            error_msg = redact_text(error_msg)
+
         meta_rows = [
-            ("时间", start_iso),
+            ("时间", iso_now()),
+            ("调用ID", call_id),
             ("调用方", caller),
             ("工作目录", cwd),
+            ("原始工作目录", original_cwd),
             ("模式", "只读" if readonly else "可写"),
             ("续聊会话", resume_sid or "-"),
-            ("会话ID", sid or "未知"),
+            ("会话ID", effective_sid or "未知"),
             ("模型", model_seen or model or "未知"),
             ("任务", truncate_text(str(task), 2000)),
             ("结果", ("成功" if ok else "失败") + (f" — {error_msg}" if error_msg else "")),
             ("耗时(秒)", str(duration_s)),
+            ("排队(秒)", str(queue_duration_s)),
             ("用量", format_usage(usage)),
-            ("估算费用(USD)", str(total_cost)),
+            ("估算费用(USD，客户端估算，非实际账单)", str(total_cost)),
         ]
-        try:
-            html_text = render_html(meta_rows, display_items, cfg)
-            html_path.parent.mkdir(parents=True, exist_ok=True)
-            html_path.write_text(html_text, encoding="utf-8")
-        except Exception as e:
-            html_path = None
-            error_msg = (error_msg + "; " if error_msg else "") + f"html render failed: {e}"
-            ok = False
+        html_path = None
+        if display_items or saw_result:
+            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            html_path = STATE_DIR / "transcripts" / f"{ts}-{call_id[:8]}-{effective_sid or 'unknown'}.html"
+            try:
+                if display_truncated[0]:
+                    display_items.append({"kind": "meta", "text": "（显示条目过多，部分已省略）"})
+                html_text = render_html(meta_rows, display_items, cfg)
+                html_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(html_path, "w", encoding="utf-8") as hf:
+                    hf.write(html_text)
+                os.chmod(html_path, 0o600)
+            except Exception as e:
+                audit_warnings.append(f"html render/write failed: {e}")
+                html_path = None
+        else:
+            audit_warnings.append("no transcript generated (no events)")
 
-    out_payload = {
-        "ok": bool(ok),
-        "result": result_text if result_text is not None else (error_msg or ""),
-        "session_id": sid,
-        "is_error": bool(is_error) if saw_result else True,
-        "model": model_seen or model,
-        "duration_s": duration_s,
-        "usage": usage,
-        "total_cost_usd": total_cost,
-        "num_turns": num_turns,
-        "transcript": str(html_path) if html_path else None,
-        "events": str(events_path) if events_path else None,
-        "timeout": timeout_reason,
-        "exit_code": exit_code,
-    }
-    if error_msg and not ok:
-        out_payload["error"] = error_msg
+        if effective_sid:
+            try:
+                save_session_meta(effective_sid, original_cwd, model=model_seen or model, call_id=call_id)
+            except Exception as e:
+                audit_warnings.append(f"session meta write failed: {e}")
 
-    try:
-        rotate_calls_index(cfg)
+        if event_writer.truncated:
+            audit_warnings.append("events log truncated at session cap")
+
+        out_payload = make_payload(
+            ok=bool(ok),
+            is_error=(bool(is_error) if saw_result else True),
+            result=redact_text(result_text) if isinstance(result_text, str) else "",
+            error=error_msg,
+            error_code=error_code,
+            session_id=effective_sid,
+            call_id=call_id,
+            cwd=cwd,
+            original_cwd=original_cwd,
+            resumed=bool(resume_sid),
+            resume_of=resume_sid,
+            model=model_seen or model,
+            duration_s=duration_s,
+            queue_duration_s=queue_duration_s,
+            usage=usage,
+            total_cost_usd=total_cost,
+            estimated_cost_usd=total_cost,
+            num_turns=num_turns,
+            transcript=str(html_path) if html_path else None,
+            events=str(events_path) if events_path else None,
+            timeout=timeout_reason,
+            exit_code=exit_code,
+            audit_ok=not bool(audit_warnings),
+            audit_error="; ".join(audit_warnings) if audit_warnings else None,
+        )
+
         rec = {
-            "ts": start_iso, "caller": caller, "cwd": cwd,
+            "ts": iso_now(),
+            "call_id": call_id,
+            "caller": caller,
+            "cwd": cwd,
+            "original_cwd": original_cwd,
             "mode": "readonly" if readonly else "write",
-            "task": truncate_text(str(task), 200),
-            "resume_of": resume_sid, "session_id": sid,
-            "ok": bool(ok), "is_error": out_payload["is_error"], "exit_code": exit_code,
-            "duration_s": duration_s, "timeout": timeout_reason,
-            "usage": usage, "total_cost_usd": total_cost,
+            "task": truncate_text(redact_text(str(task)), 200),
+            "resume_of": resume_sid,
+            "session_id": effective_sid,
+            "ok": bool(ok),
+            "is_error": out_payload["is_error"],
+            "error_code": error_code,
+            "exit_code": exit_code,
+            "duration_s": duration_s,
+            "queue_duration_s": queue_duration_s,
+            "timeout": timeout_reason,
+            "usage": usage,
+            "total_cost_usd": total_cost,
+            "num_turns": num_turns,
             "result_chars": len(result_text) if isinstance(result_text, str) else 0,
             "transcript": str(html_path) if html_path else None,
             "events": str(events_path) if events_path else None,
             "binary": binary,
+            "events_truncated": event_writer.truncated,
+            "audit_warnings": audit_warnings,
         }
-        with open(STATE_DIR / "calls.jsonl", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            append_call_record(cfg, rec)
+        except Exception as e:
+            audit_warnings.append(f"calls.jsonl append failed: {e}")
+            out_payload["audit_ok"] = False
+            out_payload["audit_error"] = "; ".join(audit_warnings)
+
+        for w in audit_warnings:
+            print(f"claude-worker: audit warning: {w}", file=sys.stderr)
+
+        prune_storage(cfg, current_sid=effective_sid)
+
+        print(json.dumps(out_payload, ensure_ascii=False))
+        return 0 if ok else (out_payload_exit(error_code) if error_code else 1)
+
+    except Interrupted as ie:
+        _terminate_group(proc)
+        return _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
+                                     call_id, ie.signum, t_start, queue_duration_s)
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    _terminate_group(proc)
+            except Exception:
+                pass
+        stack.close()
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
+
+
+def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
+                          call_id, signum, started, queue_duration_s):
+    duration_s = round(time.monotonic() - started, 3)
+    error_msg = f"interrupted by signal {signum}"
+    payload = make_payload(
+        ok=False, is_error=True, result="", error=error_msg,
+        error_code="INTERRUPTED", session_id=resume_sid, call_id=call_id,
+        cwd=cwd, original_cwd=original_cwd, resumed=bool(resume_sid),
+        resume_of=resume_sid, duration_s=duration_s,
+        queue_duration_s=queue_duration_s, exit_code=128 + signum,
+    )
+    try:
+        append_call_record(cfg, {
+            "ts": iso_now(), "call_id": call_id,
+            "caller": str(getattr(args, "caller", None) or "unknown"),
+            "cwd": cwd, "original_cwd": original_cwd,
+            "mode": "write" if getattr(args, "write", False) else "readonly",
+            "task": truncate_text(redact_text(str(task)), 200), "resume_of": resume_sid,
+            "session_id": resume_sid, "ok": False, "is_error": True,
+            "error_code": "INTERRUPTED", "exit_code": 128 + signum,
+            "duration_s": duration_s, "queue_duration_s": queue_duration_s,
+            "timeout": None,
+        })
     except Exception:
         pass
-
-    prune_storage(cfg, current_sid=sid)
-
-    for h in held:
-        try:
-            h.close()
-        except Exception:
-            pass
-
-    print(json.dumps(out_payload, ensure_ascii=False))
-    return 0 if ok else 1
+    print(json.dumps(payload, ensure_ascii=False))
+    return 1
 
 
-# ---------------------------------------------------------------- show / list / doctor
+# ---------------------------------------------------------------- show / list
+
+def validate_session_arg(s):
+    if not isinstance(s, str) or not SID_ARG_RE.fullmatch(s) or ".." in s:
+        raise WorkerError("INVALID_SESSION", f"invalid session id: {s!r}")
+    return s
+
+
+def all_known_sessions():
+    sids = set()
+    ev = STATE_DIR / "events"
+    if ev.is_dir():
+        for p in ev.glob("*.jsonl"):
+            if p.is_file() and not p.is_symlink():
+                sids.add(p.stem)
+    tr = STATE_DIR / "transcripts"
+    if tr.is_dir():
+        for p in tr.glob("*.html"):
+            m = SID_RE.search(p.name)
+            if m:
+                sids.add(m.group(0))
+    sd = STATE_DIR / "sessions"
+    if sd.is_dir():
+        for p in sd.glob("*.json"):
+            if p.is_file() and not p.is_symlink():
+                sids.add(p.stem)
+    for r in read_call_records():
+        for k in ("session_id", "resume_of"):
+            v = r.get(k)
+            if isinstance(v, str) and v and SID_ARG_RE.fullmatch(v) and ".." not in v:
+                sids.add(v)
+    return sids
+
+
+def find_session(session_arg, allow_prefix=True):
+    sid = validate_session_arg(session_arg)
+    known = all_known_sessions()
+    if sid in known:
+        return sid
+    if allow_prefix and len(sid) >= 4:
+        matches = sorted(x for x in known if x.startswith(sid))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise WorkerError("SESSION_AMBIGUOUS",
+                              f"session id prefix {sid!r} is ambiguous: {matches[:5]}")
+    raise WorkerError("SESSION_NOT_FOUND", f"session not found: {sid!r}")
+
 
 def cmd_show(args, cfg):
-    sid = args.session_id
+    sid = find_session(args.session_id, allow_prefix=True)
+    meta = load_session_meta(sid)
+    calls = [r for r in read_call_records()
+             if r.get("session_id") == sid or r.get("resume_of") == sid]
     ev_path = STATE_DIR / "events" / f"{sid}.jsonl"
-    if not ev_path.is_file():
-        matches = list((STATE_DIR / "events").glob(f"{sid}*.jsonl"))
-        if len(matches) == 1:
-            ev_path = matches[0]
-            sid = ev_path.stem
+    tr_dir = STATE_DIR / "transcripts"
+    trs = sorted(str(p) for p in tr_dir.glob(f"*-{sid}.html")) if tr_dir.is_dir() else []
+    if args.paths and not args.json:
+        print(f"events: {ev_path if ev_path.is_file() else '(none)'}")
+        print(f"session_meta: {session_meta_path(sid) if session_meta_path(sid).is_file() else '(none)'}")
+        if trs:
+            for t in trs:
+                print(f"transcript: {t}")
         else:
-            raise WorkerError(f"events not found for session {sid!r}")
-    trs = sorted((STATE_DIR / "transcripts").glob(f"*-{sid}.html"))
-    if args.paths:
-        print(f"events: {ev_path}")
-        print("transcript: " + (str(trs[-1]) if trs else "(none)"))
+            print("transcript: (none)")
         return 0
-    print(f"== session {sid} ==")
+    results = []
+    if ev_path.is_file() and not ev_path.is_symlink():
+        for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "result":
+                r = msg.get("result")
+                results.append(r if isinstance(r, str) else json.dumps(r, ensure_ascii=False))
+    if args.json:
+        out = {
+            "session_id": sid,
+            "meta": meta,
+            "calls": calls,
+            "transcripts": trs,
+            "events": str(ev_path) if ev_path.is_file() else None,
+            "results": results,
+        }
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    print(f"== 会话 {sid} ==")
+    if meta:
+        print(f"原始工作目录: {meta.get('original_cwd')}  创建: {meta.get('created')}  更新: {meta.get('updated')}")
     if trs:
-        print(f"transcript: {trs[-1]}")
-    for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            msg = json.loads(line)
-        except Exception:
-            continue
-        t = msg.get("type")
-        if t == "assistant":
-            for b in ((msg.get("message") or {}).get("content") or []):
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text":
-                    print("[assistant] " + truncate_text(b.get("text", ""), 4000))
-                elif b.get("type") == "tool_use":
-                    print(f"[tool_use] {b.get('name')}: "
-                          + truncate_text(json.dumps(b.get("input", {}), ensure_ascii=False), 300))
-        elif t == "user":
-            content = (msg.get("message") or {}).get("content")
-            if isinstance(content, list):
-                for b in content:
-                    if isinstance(b, dict) and b.get("type") == "tool_result":
-                        c = b.get("content")
-                        if isinstance(c, list):
-                            txt = "\n".join(x.get("text", "") for x in c
-                                            if isinstance(x, dict) and x.get("type") == "text")
-                        else:
-                            txt = str(c)
-                        print("[tool_result] " + truncate_text(txt, 500))
-        elif t == "result":
-            print("[result] " + truncate_text(str(msg.get("result", "")), 8000))
-            print("[meta] " + json.dumps({
-                k: msg.get(k) for k in
-                ("subtype", "is_error", "duration_ms", "num_turns", "total_cost_usd")
-            }, ensure_ascii=False))
+        print("transcript: " + trs[-1])
+    if not calls:
+        print("(无调用记录)")
+    for i, rec in enumerate(calls):
+        print(f"-- 调用 {i + 1}: {rec.get('ts', '?')} call_id={rec.get('call_id', '-')} "
+              f"caller={rec.get('caller', '?')} cwd={rec.get('cwd', '?')} "
+              f"status={'成功' if rec.get('ok') else '失败'} "
+              f"duration={rec.get('duration_s', '?')}s "
+              f"resume_of={rec.get('resume_of') or '-'}")
+        print(f"   task: {rec.get('task', '')}")
+        if i < len(results):
+            print("   result: " + truncate_text(results[i], 8000))
+    if not calls and results:
+        for r in results:
+            print("[result] " + truncate_text(r, 8000))
     return 0
 
 
 def cmd_list(args, cfg):
-    idx = STATE_DIR / "calls.jsonl"
-    if not idx.is_file():
+    recs = read_call_records()
+    if args.caller:
+        recs = [r for r in recs if r.get("caller") == args.caller]
+    if args.status == "success":
+        recs = [r for r in recs if r.get("ok")]
+    elif args.status == "failed":
+        recs = [r for r in recs if not r.get("ok")]
+    limit = max(1, int(args.limit))
+    recs = recs[-limit:]
+    if args.json:
+        print(json.dumps({"count": len(recs), "calls": recs}, ensure_ascii=False))
+        return 0
+    if not recs:
         print("(no calls yet)")
         return 0
-    lines = idx.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in lines[-max(1, int(args.limit)):]:
-        try:
-            r = json.loads(line)
-        except Exception:
-            continue
-        if r.get("ok"):
-            status = "OK"
-        elif r.get("is_error"):
-            status = "ERR"
+    for r in recs:
+        status = "成功" if r.get("ok") else "失败"
+        if args.full:
+            print(f"时间: {r.get('ts', '?')}")
+            print(f"  会话ID: {r.get('session_id')}")
+            print(f"  调用ID: {r.get('call_id')}")
+            print(f"  调用方: {r.get('caller')}  模式: {r.get('mode')}")
+            print(f"  工作目录: {r.get('cwd')}  原始工作目录: {r.get('original_cwd')}")
+            print(f"  状态: {status}  error_code: {r.get('error_code')}  耗时: {r.get('duration_s')}s  排队: {r.get('queue_duration_s')}s")
+            print(f"  transcript: {r.get('transcript')}")
+            print(f"  任务: {r.get('task', '')}")
         else:
-            status = "FAIL"
-        print(f"{r.get('ts', '?')}  {status:4s}  {str(r.get('session_id') or '-')[:8]}  "
-              f"{r.get('duration_s', '?')}s  {r.get('caller', '?')}  {str(r.get('task', ''))[:80]}")
+            sid_short = str(r.get("session_id") or "-")[:8]
+            print(f"{r.get('ts', '?')}  {status}  {sid_short}  "
+                  f"{r.get('duration_s', '?')}s  {r.get('caller', '?')}  {str(r.get('task', ''))[:80]}")
     return 0
 
 
-def run_doctor(args, cfg):
-    print(f"claude-worker doctor (v{VERSION})")
-    print(f"config: {CONFIG_PATH} ({'found' if CONFIG_PATH.is_file() else 'missing, using defaults'})")
-    ok = True
-    print(f"python: {sys.version.split()[0]}")
+# ---------------------------------------------------------------- doctor
+
+def _parse_frontmatter(text):
+    if not text.startswith("---"):
+        return None, "missing YAML frontmatter"
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None, "unterminated YAML frontmatter"
+    fm = {}
+    for line in parts[1].splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            continue
+        k, _, v = line.partition(":")
+        fm[k.strip()] = v.strip().strip('"').strip("'")
+    if fm.get("name") != "claude-worker":
+        return fm, "frontmatter name must be claude-worker"
+    if not fm.get("description"):
+        return fm, "frontmatter description missing"
+    return fm, None
+
+
+def _check_skills():
+    checks = []
+    contents = []
+    for p in SKILL_PATHS:
+        if not p.is_file():
+            checks.append({"name": f"skill_file:{p}", "status": "WARN",
+                           "message": f"missing skill file: {p}"})
+            contents.append(None)
+            continue
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            checks.append({"name": f"skill_file:{p}", "status": "WARN", "message": str(e)})
+            contents.append(None)
+            continue
+        contents.append(data)
+        fm, err = _parse_frontmatter(data.decode("utf-8", errors="replace"))
+        if err:
+            checks.append({"name": f"skill_format:{p}", "status": "WARN", "message": err})
+        else:
+            checks.append({"name": f"skill_format:{p}", "status": "PASS",
+                           "message": f"frontmatter ok (name={fm.get('name')})"})
+    if all(x is not None for x in contents):
+        same = len(set(contents)) == 1
+        checks.append({"name": "skill_consistency",
+                       "status": "PASS" if same else "WARN",
+                       "message": "two skill copies are identical" if same else "two skill copies differ"})
+    oy = OPENAI_YAML_PATH
+    if not oy.is_file():
+        checks.append({"name": "codex_openai_yaml", "status": "WARN",
+                       "message": f"optional file missing: {oy}"})
+    else:
+        try:
+            txt = oy.read_text(encoding="utf-8")
+            ok_fields = all(k in txt for k in ("interface:", "display_name:", "short_description:", "default_prompt:"))
+            checks.append({"name": "codex_openai_yaml",
+                           "status": "PASS" if ok_fields else "FAIL",
+                           "message": str(oy) if ok_fields else "missing required interface fields"})
+        except OSError as e:
+            checks.append({"name": "codex_openai_yaml", "status": "FAIL", "message": str(e)})
+    return checks
+
+
+def _probe(cfg, binary, timeout):
+    info = {"status": "FAIL", "message": ""}
+    cmd = [binary, "-p", "Reply with exactly: OK",
+           "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+           "--permission-prompts", "none", "--strict-mcp-config",
+           "--no-session-persistence", "--tools", "", "--settings", build_guard_settings(cfg)]
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           cwd=str(STATE_DIR), env=build_env(cfg))
+    except Exception as e:
+        info["message"] = f"probe failed to start: {e}"
+        return info
+    elapsed = round(time.monotonic() - t0, 2)
+    init = None
+    result = None
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "system" and msg.get("subtype") == "init":
+            init = msg
+        elif msg.get("type") == "result":
+            result = msg
+    problems = []
+    if p.returncode != 0:
+        problems.append(f"exit code {p.returncode}")
+    if not isinstance(result, dict):
+        problems.append("no result event")
+    else:
+        if result.get("is_error") is not False:
+            problems.append(f"is_error is {result.get('is_error')!r}")
+        rtext = result.get("result")
+        if not isinstance(rtext, str) or rtext.strip() != "OK":
+            problems.append(f"result is {rtext!r}, expected 'OK'")
+        sid = result.get("session_id")
+        if not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+            problems.append(f"session_id invalid: {sid!r}")
+        if not isinstance(result.get("is_error"), bool):
+            problems.append("is_error not bool")
+        if not isinstance(result.get("usage"), dict):
+            problems.append("usage missing or not object")
+        tc = result.get("total_cost_usd")
+        if isinstance(tc, bool) or not isinstance(tc, (int, float)):
+            problems.append(f"total_cost_usd invalid: {tc!r}")
+        if type(result.get("num_turns")) is not int:
+            problems.append(f"num_turns invalid: {result.get('num_turns')!r}")
+        if type(result.get("duration_ms")) is not int:
+            problems.append(f"duration_ms invalid: {result.get('duration_ms')!r}")
+    if isinstance(init, dict):
+        tools = init.get("tools")
+        if not isinstance(tools, list) or tools:
+            problems.append(f"probe tools not empty: {tools!r}")
+    else:
+        problems.append("no init event")
+    info["duration_s"] = elapsed
+    if isinstance(result, dict):
+        info["session_id"] = result.get("session_id")
+        info["usage"] = result.get("usage")
+        info["total_cost_usd"] = result.get("total_cost_usd")
+        info["num_turns"] = result.get("num_turns")
+        info["result"] = result.get("result")
+        info["is_error"] = result.get("is_error")
+    if isinstance(init, dict):
+        info["model"] = init.get("model")
+        info["tools"] = init.get("tools")
+    if problems:
+        info["status"] = "FAIL"
+        info["message"] = "; ".join(problems)
+    else:
+        info["status"] = "PASS"
+        info["message"] = f"probe OK in {elapsed}s (model={info.get('model')})"
+    return info
+
+
+def run_doctor(args):
+    checks = []
+
+    def add(name, status, message):
+        checks.append({"name": name, "status": status, "message": message})
+
+    pyver = sys.version.split()[0]
+    if sys.version_info >= (3, 10):
+        add("python", "PASS", pyver)
+    else:
+        add("python", "FAIL", f"Python 3.10+ required, got {pyver}")
+
+    try:
+        cfg = load_config()
+        add("config", "PASS", f"{CONFIG_PATH} parsed and validated")
+    except WorkerError as e:
+        add("config", "FAIL", e.message)
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["deny_paths"] = list(DEFAULT_DENY_PATHS)
+        cfg["deny_name_globs"] = list(DEFAULT_DENY_NAME_GLOBS)
+
     binary = None
     try:
         binary = find_claude_binary(cfg)
-        print(f"binary: {binary}")
+        add("binary", "PASS", binary)
         v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
-        print(f"version: {v.stdout.strip() or v.stderr.strip()}")
+        ver = (v.stdout.strip() or v.stderr.strip())
+        add("claude_version", "PASS" if ver else "FAIL", ver or "no version output")
         help_run = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=30)
         help_text = help_run.stdout + help_run.stderr
-        required_flags = ["--print", "--output-format", "--resume", "--tools",
-                          "--permission-prompts", "--strict-mcp-config",
-                          "--permission-mode", "--effort", "--no-session-persistence"]
-        missing = [f for f in required_flags if f not in help_text]
+        missing = [f for f in REQUIRED_CLI_FLAGS if f not in help_text]
         if missing:
-            ok = False
-            print(f"missing CLI flags: {missing}")
+            add("cli_flags", "FAIL", f"missing CLI flags: {missing}")
         else:
-            print(f"required flags: OK ({len(required_flags)})")
+            add("cli_flags", "PASS", f"required flags present ({len(REQUIRED_CLI_FLAGS)})")
     except Exception as e:
-        ok = False
-        print(f"binary check FAILED: {e}")
-        binary = None
+        add("binary", "FAIL", str(e))
+
     roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
-    for r in roots:
-        status = "OK" if os.path.isdir(r) else "MISSING"
-        if status != "OK":
-            ok = False
-        print(f"allowed root {r}: {status}")
+    bad_roots = [r for r in roots if not os.path.isdir(r)]
+    add("allowed_roots", "FAIL" if bad_roots else "PASS",
+        f"missing: {bad_roots}" if bad_roots else f"{len(roots)} root(s) ok")
+
     try:
         ensure_dirs()
-        print(f"state dir: {STATE_DIR} writable")
+        harden_state_tree()
+        perms = check_state_permissions()
+        add("state_permissions", "FAIL" if perms else "PASS",
+            "; ".join(perms[:5]) if perms else f"{STATE_DIR} (700/600, owned)")
     except Exception as e:
-        ok = False
-        print(f"state dir FAILED: {e}")
-    print(f"max_concurrent={cfg.get('max_concurrent')} allow_write={cfg.get('allow_write')} "
-          f"total_timeout_s={cfg.get('total_timeout_s')} stall_timeout_s={cfg.get('stall_timeout_s')}")
+        add("state_permissions", "FAIL", str(e))
+
+    add("readonly_default", "PASS" if cfg.get("allow_write") is False else "WARN",
+        f"allow_write={cfg.get('allow_write')!r}")
+    add("concurrency", "PASS",
+        f"max_concurrent={cfg.get('max_concurrent')} queue_timeout_s={cfg.get('queue_timeout_s')}")
+    add("timeouts", "PASS",
+        f"total_timeout_s={cfg.get('total_timeout_s')} stall_timeout_s={cfg.get('stall_timeout_s')}")
+
+    for c in _check_skills():
+        checks.append(c)
+
+    probe_info = None
     if args.no_probe:
-        print("probe: skipped")
+        add("probe", "PASS" if binary else "WARN", "skipped (--no-probe)")
     elif binary:
-        t0 = time.time()
-        cmd = [binary, "-p", "Reply with exactly: OK", "--output-format", "json",
-               "--permission-prompts", "none", "--strict-mcp-config",
-               "--no-session-persistence"]
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout,
-                               cwd=str(STATE_DIR), env=build_env(cfg))
-        except Exception as e:
-            ok = False
-            print(f"probe FAILED: {e}")
+        probe_info = _probe(cfg, binary, args.timeout)
+        add("probe", probe_info["status"], probe_info["message"])
+        if probe_info.get("model"):
+            add("model", "PASS", str(probe_info.get("model")))
         else:
-            if p.returncode != 0:
-                ok = False
-                print(f"probe exit={p.returncode} stderr_tail={p.stderr[-500:]!r}")
-            try:
-                data = json.loads(p.stdout)
-                print("probe: OK in %.1fs" % (time.time() - t0))
-                for key in ("model", "result", "session_id", "is_error", "usage",
-                            "total_cost_usd", "num_turns", "duration_ms"):
-                    if key in data:
-                        print(f"  {key}: {data.get(key)!r}")
-                print("  fields present: " + str({k: (k in data) for k in
-                                                   ("result", "session_id", "is_error",
-                                                    "usage", "total_cost_usd", "num_turns")}))
-                for must in ("result", "session_id", "is_error"):
-                    if must not in data:
-                        ok = False
-                        print(f"  probe missing required field: {must}")
-            except Exception as e:
-                ok = False
-                print(f"probe JSON parse FAILED: {e}; stdout_tail={p.stdout[-500:]!r}")
-    print("doctor: " + ("PASS" if ok else "FAIL"))
-    return 0 if ok else 1
+            add("model", "WARN", "model name not reported by CLI init event")
+    else:
+        add("probe", "FAIL", "skipped: no binary")
+
+    statuses = [c["status"] for c in checks]
+    overall = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else "PASS")
+    result = {"overall": overall, "version": VERSION, "config_path": str(CONFIG_PATH),
+              "checks": checks}
+    if probe_info:
+        result["probe"] = probe_info
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"claude-worker doctor (v{VERSION})")
+        for c in checks:
+            print(f"{c['status']:4s} {c['name']}: {c['message']}")
+        print(f"doctor: {overall}")
+    return 0 if overall != "FAIL" else 1
 
 
 # ---------------------------------------------------------------- cli
+
+class WorkerArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise WorkerError("INVALID_ARGS", message, exit_code=2)
+
 
 def add_common_call_args(p):
     p.add_argument("--cwd", default=None)
@@ -1045,11 +2284,11 @@ def add_common_call_args(p):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(
+    p = WorkerArgumentParser(
         prog="claude-worker",
-        description="Delegate tasks to a headless Claude Code session (DeepSeek-backed).")
+        description="Delegate tasks to a headless Claude Code session (read-only by default).")
     p.add_argument("--version", action="version", version=f"claude-worker {VERSION}")
-    sub = p.add_subparsers(dest="cmd")
+    sub = p.add_subparsers(dest="cmd", parser_class=WorkerArgumentParser)
 
     pr = sub.add_parser("run", help="run a new task (or --resume a session)")
     pr.add_argument("task", nargs="?", default=None)
@@ -1064,20 +2303,31 @@ def build_parser():
     ps = sub.add_parser("show", help="show a worker session")
     ps.add_argument("session_id")
     ps.add_argument("--paths", action="store_true")
+    ps.add_argument("--json", action="store_true")
     ps.add_argument("--text", action="store_true", default=True, help="print readable text (default)")
 
     pl = sub.add_parser("list", help="list recent worker calls")
     pl.add_argument("--limit", type=int, default=20)
+    pl.add_argument("--json", action="store_true")
+    pl.add_argument("--full", action="store_true")
+    pl.add_argument("--caller", default=None)
+    pl.add_argument("--status", choices=["success", "failed"], default=None)
 
-    pd = sub.add_parser("doctor", help="self-check binary, flags, config and a live probe")
+    pd = sub.add_parser("doctor", help="self-check binary, flags, config, permissions and probe")
     pd.add_argument("--no-probe", action="store_true")
     pd.add_argument("--timeout", type=float, default=180)
+    pd.add_argument("--json", action="store_true")
+
+    sub.add_parser("__guard", help=argparse.SUPPRESS)
     return p
 
 
 def load_task(args):
     if getattr(args, "task_file", None):
-        return Path(args.task_file).read_text(encoding="utf-8")
+        try:
+            return Path(args.task_file).read_text(encoding="utf-8")
+        except OSError as e:
+            raise WorkerError("INVALID_ARGS", f"cannot read task file: {e}")
     task = getattr(args, "task", None)
     if task is None:
         if not sys.stdin.isatty():
@@ -1090,50 +2340,87 @@ def load_task(args):
     return task
 
 
+def _emit_error_json(e):
+    payload = make_payload(error=e.message, error_code=e.code, exit_code=e.exit_code,
+                           is_error=True)
+    print(json.dumps(payload, ensure_ascii=False))
+
+
 def main(argv=None):
+    try:
+        os.umask(0o077)
+    except Exception:
+        pass
     argv = list(sys.argv[1:] if argv is None else argv)
-    known = {"run", "resume", "show", "list", "doctor"}
+    known = {"run", "resume", "show", "list", "doctor", "__guard"}
+    raw_cmd = argv[0] if argv and argv[0] in known else "run"
     if argv and argv[0] not in known and argv[0] not in ("-h", "--help", "--version"):
         argv = ["run"] + argv
     parser = build_parser()
-    args, extras = parser.parse_known_args(argv)
+    try:
+        args, extras = parser.parse_known_args(argv)
+    except WorkerError as e:
+        if raw_cmd in ("run", "resume"):
+            _emit_error_json(e)
+        else:
+            print(f"claude-worker: {e.message}", file=sys.stderr)
+        return e.exit_code
     if not args.cmd:
         parser.print_help()
         return 2
+    if getattr(args, "cmd", None) == "__guard":
+        try:
+            return cmd_guard()
+        except Exception as e:
+            print(f"claude-worker guard internal error: {e}", file=sys.stderr)
+            return 2
     if extras:
-        # argparse quirk: words after an option can be left over from an optional
-        # positional (e.g. `resume <id> --caller x "<msg>"`). Re-join them as task
-        # text; reject anything that looks like an option.
         if args.cmd in ("run", "resume") and not any(
                 t.startswith("-") and t != "-" for t in extras):
             joined = " ".join(extras)
             args.task = (str(args.task) + " " + joined).strip() if getattr(args, "task", None) else joined
         else:
-            parser.error("unrecognized arguments: " + " ".join(extras))
+            e = WorkerError("INVALID_ARGS", "unrecognized arguments: " + " ".join(extras))
+            if args.cmd in ("run", "resume"):
+                _emit_error_json(e)
+            else:
+                print(f"claude-worker: {e.message}", file=sys.stderr)
+            return e.exit_code
     try:
-        cfg = load_config()
         if args.cmd == "doctor":
-            return run_doctor(args, cfg)
+            return run_doctor(args)
+        cfg = load_config()
         if args.cmd == "show":
             return cmd_show(args, cfg)
         if args.cmd == "list":
             return cmd_list(args, cfg)
         if args.cmd == "run":
             task = load_task(args)
-            if not task:
-                raise WorkerError("no task given")
+            if not task or not task.strip():
+                raise WorkerError("INVALID_ARGS", "no task given")
             return do_call(args, cfg, task, resume_sid=args.resume_sid)
         if args.cmd == "resume":
             task = load_task(args)
-            if not task:
-                raise WorkerError("no follow-up message given")
+            if not task or not task.strip():
+                raise WorkerError("INVALID_ARGS", "no follow-up message given")
             return do_call(args, cfg, task, resume_sid=args.session_id)
     except WorkerError as e:
         if args.cmd in ("run", "resume"):
-            print(json.dumps({"ok": False, "error": str(e), "result": str(e)}, ensure_ascii=False))
-            return 2
-        print(f"claude-worker: {e}", file=sys.stderr)
-        return 2
+            _emit_error_json(e)
+        else:
+            if getattr(args, "json", False) and args.cmd in ("show", "list"):
+                print(json.dumps({"ok": False, "error": e.message, "error_code": e.code},
+                                 ensure_ascii=False))
+            else:
+                print(f"claude-worker: {e.message}", file=sys.stderr)
+        return e.exit_code
+    except Exception as e:
+        e2 = WorkerError("INTERNAL_ERROR", f"{type(e).__name__}: {e}")
+        if args.cmd in ("run", "resume"):
+            _emit_error_json(e2)
+        else:
+            print(f"claude-worker: internal error: {e2.message}", file=sys.stderr)
+        return e2.exit_code
     return 0
 
 

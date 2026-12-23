@@ -1,186 +1,288 @@
 # claude-worker
 
-把一个无头的 [Claude Code](https://code.claude.com/docs/en/headless) 会话包装成命令行子 agent，让本机其他能跑 shell 的 agent（Claude Code、Codex、Gemini CLI、自写脚本等）把**只读分析任务**（读日志、翻代码、多文件排查）外包给一个更便宜的模型（在 `~/.claude/settings.json` 里配置，例如 DeepSeek）。
+把无头的 [Claude Code](https://code.claude.com/docs/en/headless) 会话包装成命令行子 agent，让本机其他能跑 shell 的 agent（Claude Code、Codex、Gemini CLI、自写脚本等）把**只读分析任务**（读日志、翻代码、多文件排查、CFD 科研源码分析）外包给一个更便宜的模型（在 `~/.claude/settings.json` 里配置，例如 DeepSeek）。
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-## 特性
+当前版本：**v1.2.0**（2026-12-23 工程化升级版，见 [CHANGELOG](CHANGELOG.md)）。
 
-- **一条命令调用**：`claude-worker run --cwd DIR "任务"` → stdout 返回一个 JSON（最终汇报 `result`、`session_id`、`is_error`、`usage` 等）。调用方看到的就是 worker 的完成汇报。
-- **会话可续**：拿 `session_id` 用 `resume` 继续追问，同一个子会话保留全部上下文。
-- **只读是硬限制**：默认只开放 `Read`、`Grep`、`Glob` 三个内置工具，没有 `Bash`（不能起长任务）、没有 `Edit/Write`、没有 `Agent`（不能递归套娃）、没有 `WebFetch`（不能外传数据）。
-- **可写档默认关闭**：配置 `allow_write = true` 并传 `--write` 才开放文件编辑工具（依然没有 `Bash`），并带按工作目录的写者锁。
-- **审计**：`calls.jsonl` 索引 + `events/<session>.jsonl` 原始事件流 + `transcripts/<时间>-<session>.html` **中文可读转录**（自包含、可折叠工具调用、暗色适配、浏览器/VS Code 预览都能看）。
-- **护栏**：`cwd` 白名单（realpath 前缀校验）、总超时（默认 1800 s）+ 停滞超时（默认 600 s）、按进程组杀进程、同会话独占锁、并发默认不限（可配）、嵌套深度限制。
-- **保留策略**：`events/` 与 `transcripts/` 有总量封顶，超了按最旧会话整组清理；`calls.jsonl` 到 8 MiB 轮转。
-- **自检**：`claude-worker doctor` 检查二进制、必需 CLI 参数、目录权限，并跑一次最小探针。
-- **零依赖**：Python 3.10+ 标准库，无 pip/npm 包。
+## 1. 系统架构
 
-## 环境要求
+```
+调用方 Agent (Claude Code / Codex / 脚本)
+        │  shell 执行  ~/.local/bin/claude-worker
+        ▼
+claude-worker（Python 3 标准库）
+  ├─ 配置严格校验 / 会话元数据 / 会话锁 / 并发槽位 / 超时与信号处理
+  ├─ 生成进程级 --settings：permissions.deny（敏感路径）+ PreToolUse hook
+  └─ 调用 claude -p --output-format stream-json（子进程）
+        └─ 模型/凭据来自 Claude Code 自己的 ~/.claude/settings.json
+        │
+        ▼  stdout JSON（result / session_id / call_id / transcript / usage …）
+调用方 Agent
+```
 
-- Linux 或 macOS，`python3` ≥ 3.10
-- 本机已安装 Claude Code CLI（`claude` 在 `PATH`，或自动探测 VS Code 扩展内置二进制；也可在配置里用 `binary` 指定绝对路径）
-- Claude Code 本身能正常工作：模型、网关、令牌都在它自己的 `~/.claude/settings.json` 里配置好了（worker 自动继承，本仓库脚本不含任何密钥）
-- 可选：`cron` 用来定时同步本仓库
+- 只读档硬限制工具集为 `Glob`、`Grep`、`Read`（没有 `Bash`/`Edit`/`Write`/`WebFetch`/`Agent`）。
+- 敏感路径由两层防护：Claude Code 官方 `permissions.deny` 的 `Read(...)` 规则 + `PreToolUse` hook（`claude-worker __guard`，校验实际工具输入路径，符号链接解析后判断）。
+- 每次调用都会记录审计：`calls.jsonl` 索引、`events/<session>.jsonl` 原始事件流、`transcripts/<时间>-<call_id>-<session>.html` 中文可读转录。
+- 默认不持久化/不展示模型内部推理（`log_thinking = false`），并对常见凭据格式做脱敏（不能保证绝对安全，见 [PRIVACY.md](PRIVACY.md)）。
 
-## 安装
+## 2. 文件布局
+
+安装后：
+
+```
+~/.local/bin/claude-worker            封装脚本（可执行）
+~/.local/bin/claude-worker-sync       可选：GitHub 自动同步脚本
+~/.config/claude-worker/config.toml   配置（600；从 config.example.toml 复制）
+~/.config/claude-worker/sync.env      可选：本地代理等环境变量（不进 git）
+~/.agents/skills/claude-worker/SKILL.md          Codex / Gemini 等读取（独立副本）
+~/.agents/skills/claude-worker/agents/openai.yaml  Codex 界面元数据（可选）
+~/.claude/skills/claude-worker/SKILL.md          Claude Code 读取（独立副本）
+~/.local/state/claude-worker/          状态与审计（目录 700、文件 600）
+  ├─ calls.jsonl                       调用索引（8 MiB 轮转）
+  ├─ events/<session_id>.jsonl         原始 stream-json 事件流（单会话 50 MiB 封顶）
+  ├─ transcripts/<时间>-<call_id>-<sid>.html  中文可读转录（单文件 4 MiB 封顶）
+  ├─ sessions/<session_id>.json        会话元数据（原始工作目录等）
+  ├─ locks/                            会话锁 / 写者锁
+  └─ slots/                            并发槽位
+```
+
+两份 `SKILL.md` 采用“独立副本 + 安装脚本同步”方案（方案 B）：由 `./install.sh` 从仓库正本覆盖安装，`doctor` 检查两份内容是否一致。
+
+## 3. 快速开始
 
 ```bash
 git clone https://github.com/Possessed6/claude-worker.git
 cd claude-worker
-./install.sh
+./install.sh          # 安装脚本软链、复制两份 SKILL.md 与 openai.yaml、生成 config.toml
+# 编辑 ~/.config/claude-worker/config.toml 的 allowed_roots（默认只有 ~）
+claude-worker doctor  # 自检（含一次最小真实探针）
 ```
 
-`install.sh` 会：
+环境要求：Linux/macOS、Python ≥ 3.10；本机已安装可用的 Claude Code CLI（`claude` 在 PATH，或自动探测 VS Code 扩展内置二进制，或配置 `binary = "/abs/path/claude"`）；Claude Code 自身已配置好模型/网关/凭据；不需要任何新的 pip/npm 依赖。
 
-- 把 `claude-worker`、`claude-worker-sync` 软链到 `~/.local/bin/`
-- 把 `SKILL.md` 软链到 `~/.agents/skills/claude-worker/`（Codex、Gemini 等）和 `~/.claude/skills/claude-worker/`（Claude Code）
-- 如果 `~/.config/claude-worker/config.toml` 不存在，从 `config.example.toml` 复制一份
-
-然后按需编辑 `~/.config/claude-worker/config.toml` 的 `allowed_roots`（默认只有 `~`），并确认 `~/.local/bin` 在 `PATH` 里：
+## 4. 常用命令
 
 ```bash
-claude-worker doctor
-```
+# 新任务（默认只读）
+claude-worker run --cwd /path/to/project --caller my-agent "任务描述"
 
-`doctor` 末尾应显示 `doctor: PASS`。
+# 用 session_id 续聊（默认恢复该会话原始工作目录）
+claude-worker resume <session_id> "追问"
 
-## 用法
-
-```bash
-# 派一个新任务（只读），返回 JSON
-claude-worker run --cwd /path/to/project --caller my-agent "用 Grep 查 xxx 在哪里定义，用一句话回答"
-
-# 用 session_id 继续追问同一会话
-claude-worker resume <session_id> "刚才那个文件的第 10 行是什么？"
-
-# 查看某次会话的精简文本记录 / 文件路径
+# 查看历史（不触发模型调用）
 claude-worker show <session_id> --text
+claude-worker show <session_id> --json
 claude-worker show <session_id> --paths
-
-# 最近调用列表
-claude-worker list --limit 10
+claude-worker list --limit 20
+claude-worker list --json --caller agent-test --status failed
+claude-worker list --full
 
 # 自检
-claude-worker doctor --no-probe   # 只做静态检查，不发请求
-claude-worker doctor              # 含一次最小真实调用
+claude-worker doctor
+claude-worker doctor --no-probe
+claude-worker doctor --json
 ```
 
-`run` / `resume` 常用选项：
+`run` / `resume` 选项：`--cwd DIR`、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`（任务写 `-` 从 stdin 读）、`--resume SESSION_ID`（run 用）。`--write` 仅在配置 `allow_write = true` 时可用，默认拒绝。
 
-| 选项 | 含义 |
-|---|---|
-| `--cwd DIR` | 子进程工作目录（必须位于 `allowed_roots` 内，默认当前目录） |
-| `--write` | 可写档（需配置 `allow_write = true`；默认只读） |
-| `--model NAME` / `--effort LEVEL` | 透传给 `claude`；默认跟随 `settings.json` |
-| `--budget USD` | 透传 `--max-budget-usd`（可选；自定义网关下计价字段可能不可靠） |
-| `--timeout S` / `--stall-timeout S` | 覆盖默认总超时 / 无事件停滞超时 |
-| `--caller LABEL` | 记入日志的调用方标签 |
-| `--task-file FILE` | 从文件读任务；任务参数写 `-` 则从 stdin 读 |
-| `--resume SESSION_ID` | `run` 也可以带会话 ID 续聊 |
-
-### 返回的 JSON
+返回 JSON（成功与失败结构一致，缺失值为 `null`）：
 
 ```json
 {
-  "ok": true,
-  "result": "worker 的最终汇报全文……",
-  "session_id": "5b3f2c1a-...",
-  "is_error": false,
+  "ok": true, "is_error": false, "result": "最终汇报全文……",
+  "error": null, "error_code": null,
+  "session_id": "5b3f2c1a-...", "call_id": "a1b2c3d4e5f60708",
+  "cwd": "/abs/dir", "original_cwd": "/abs/dir",
+  "resumed": false, "resume_of": null,
   "model": "deepseek-flash[1m]",
-  "duration_s": 4.31,
-  "usage": {"input_tokens": 9887, "output_tokens": 182, "...": "..."},
-  "total_cost_usd": 0.037959,
+  "duration_s": 4.31, "queue_duration_s": 0.0,
+  "usage": {"input_tokens": 9887, "output_tokens": 182},
+  "total_cost_usd": 0.038, "estimated_cost_usd": 0.038,
   "num_turns": 4,
-  "transcript": "/home/USER/.local/state/claude-worker/transcripts/20261223-202212-<sid>.html",
+  "transcript": "/home/USER/.local/state/claude-worker/transcripts/…html",
   "events": "/home/USER/.local/state/claude-worker/events/<sid>.jsonl",
-  "timeout": null,
-  "exit_code": 0
+  "timeout": null, "exit_code": 0,
+  "audit_ok": true, "audit_error": null
 }
 ```
 
-- `ok` 为 false 时带有 `error`；进程退出码非 0。
-- `result` 只是最终汇报；中间思考、工具调用、工具结果在 HTML 转录和 events jsonl 里。
-- `total_cost_usd` 是 Claude Code 客户端按 Anthropic 计价做的估算，走第三方网关（如 DeepSeek）时不代表实际账单。
+- 退出码：`0` 成功；`1` 运行失败（超时 / 模型错误 / 结果缺失 / session 不一致 / 被信号中断）；`2` 预检失败（参数、配置、目录护栏、写保护、锁/排队、二进制缺失等）；`3` 内部错误。
+- `total_cost_usd` / `estimated_cost_usd` 是 Claude Code 客户端按 Anthropic 计价做的**估算**，走第三方网关（如 DeepSeek）时不是实际账单金额。
 
-## 配置（`~/.config/claude-worker/config.toml`）
+## 5. 配置字段及默认值
 
-完整示例见 `config.example.toml`：
+`~/.config/claude-worker/config.toml`（严格校验：未知键、重复键、类型错误、非法范围都会报错并指出行号；布尔值必须是未加引号的 `true`/`false`，`allow_write = "false"` 会被拒绝而不是误开写入）：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `max_concurrent` | `0` | 0 = 不限流；N > 0 = 最多 N 个并发，超出 FIFO 排队 |
-| `queue_timeout_s` | `3600` | 排队等槽位的超时 |
-| `allowed_roots` | `["~"]` | 允许作为 `--cwd` 的根目录（realpath 前缀匹配） |
-| `total_timeout_s` | `1800` | 单次调用总超时 |
-| `stall_timeout_s` | `600` | stdout 无任何事件的停滞超时 |
-| `allow_write` | `false` | 是否允许 `--write` 可写档 |
+| `max_concurrent` | `4` | 最大并发 Worker 数；`0` = 不限；有槽位竞争式排队（非严格 FIFO） |
+| `queue_timeout_s` | `300` | 等待并发槽位的超时 |
+| `allowed_roots` | `["~"]` | 允许作为 `--cwd` 的根目录（realpath 前缀校验） |
+| `total_timeout_s` | `900` | 单次调用总超时（monotonic clock） |
+| `stall_timeout_s` | `180` | 无“实质进展”事件的停滞超时（心跳不算进展） |
+| `allow_write` | `false` | 是否允许 `--write` 可写档（仅文件编辑工具，无 Bash） |
 | `max_depth` | `3` | 嵌套深度上限（环境变量 `CLAUDE_WORKER_DEPTH`） |
-| `binary` | `""` | 空 = 自动找；否则 `claude` 可执行文件绝对路径 |
-| `default_model` / `default_effort` | `""` | 空 = 跟随 `settings.json` |
+| `binary` | `""` | 空 = 自动探测（VS Code 扩展二进制 / PATH claude）；或绝对路径 |
+| `default_model` / `default_effort` | `""` | 空 = 跟随 `settings.json`；effort 可选 low/medium/high/xhigh/max |
+| `default_budget_usd` | `0` | >0 时作为默认 `--max-budget-usd` |
+| `deny_paths` | 见示例 | 敏感路径黑名单（绝对路径或 `~/...`），默认含 SSH/云凭据/浏览器凭据/`~/.claude`/`sync.env` 等 |
+| `extra_deny_paths` | `[]` | 追加的敏感路径 |
+| `deny_name_globs` | 见示例 | 敏感文件名模式（`.env*`、`*.pem`、`*.key`、`id_rsa*` 等） |
+| `log_thinking` | `false` | 是否记录/显示模型内部推理内容（默认不记录不展示） |
 | `events_total_cap_mb` | `1024` | `events/` 目录总量封顶 |
 | `transcripts_total_cap_mb` | `256` | `transcripts/` 目录总量封顶 |
 | `calls_index_cap_mb` | `8` | `calls.jsonl` 轮转阈值 |
-| `session_events_cap_mb` | `50` | 单会话事件文件封顶 |
+| `session_events_cap_mb` | `50` | 单会话事件文件封顶（到顶写截断标记） |
 | `transcript_max_mb` | `4` | 单份 HTML 封顶 |
 | `event_str_max_chars` / `event_line_max_kb` | `16384` / `64` | 事件日志截断阈值 |
 | `transcript_tool_result_max_kb` | `32` | HTML 里单条工具结果截断阈值 |
 
-## 状态与日志
+## 6. 正常只读调用示例
 
-默认都在 `~/.local/state/claude-worker/`：
+```bash
+claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration --caller codex --timeout 600 \
+  "只读分析 hyStrath 求解器中某变量的定义与调用链，输出结论摘要、关键证据（文件路径:行号）、不确定之处。不要修改任何文件。"
+```
 
-- `calls.jsonl`：每次调用一行摘要（时间、调用方、cwd、任务、会话 ID、状态、耗时、用量、转录路径）。
-- `events/<session_id>.jsonl`：原始 stream-json 事件流（唯一真相源）。
-- `transcripts/<时间>-<session_id>.html`：中文可读转录，自包含、无外链、无 JS，VS Code 预览或浏览器直接打开。
-- `locks/`、`slots/`：会话锁、写者锁、并发槽位。
+## 7. 续聊
 
-会话本身（`~/.claude/projects/.../<session_id>.jsonl`）由 Claude Code 管理；`claude -p` 会话不会出现在 Claude Code 的会话选择器里，这是官方行为。要看可以打开 HTML 转录，或在终端 `claude --resume <session_id>`。
+```bash
+claude-worker resume <session_id> "刚才那个函数在哪个文件第几行？"
+# 或
+claude-worker run --resume <session_id> --cwd /abs/dir "追问"
+```
 
-## 给其他 agent 用（skill）
+- 续聊默认恢复会话原始工作目录 `original_cwd`（来自 `sessions/<sid>.json`；历史会话依次回退到 events 的 init 事件 cwd、calls 索引），不会静默使用调用方当前目录；无法确定时要求显式 `--cwd`。
+- 显式 `--cwd` 切换目录会重新校验 `allowed_roots`；`original_cwd` 保持不变。
+- 同一 `session_id` 同时只能有一个 `resume`；底层返回的 session_id 与请求不一致会报 `SESSION_ID_MISMATCH`。
 
-`install.sh` 会把本仓库的 `SKILL.md` 软链到：
+## 8. 并发调用
 
-- `~/.agents/skills/claude-worker/SKILL.md`：遵循 Agent Skills 标准的工具（Codex、Gemini CLI 等）
-- `~/.claude/skills/claude-worker/SKILL.md`：Claude Code
+- 默认最多 4 个并发 Worker，超出在共享槽位池竞争等待（不是严格 FIFO）；`max_concurrent = 0` 取消上限。
+- 不同独立会话可并行；同会话续聊互斥；并发写入 `calls.jsonl` 有文件锁与原子追加；清理策略不会删除正在运行的会话数据。
+- `doctor` 可确认当前并发配置；`list --json` 可查每次 `call_id`、耗时、排队时间。
 
-调用方 agent 看到 skill 的 `description` 后会在合适任务（大量只读阅读/多步排查）自动加载；也可以显式说“用 claude-worker skill 做……”或在 Claude Code 里输入 `/claude-worker`。想强制默认使用，可在调用方的 `CLAUDE.md` / `AGENTS.md` 里加一行规则。
+## 9. 查看 HTML 调用记录
+
+- 路径：`~/.local/state/claude-worker/transcripts/<时间>-<call_id前8位>-<session_id>.html`
+- 自包含（内联 CSS、无外链、无 JS、Content-Security-Policy `default-src 'none'`），中文界面，工具调用/结果可折叠，暗色模式自适应；VS Code 预览或浏览器直接打开。
+- 默认不展示模型内部推理；超长工具结果按阈值截断并标注；凭据样式的文本会被脱敏。
+
+## 10. 查询 JSON 审计记录
+
+- 索引：`~/.local/state/claude-worker/calls.jsonl`（每行一次调用的摘要：`ts`、`call_id`、`caller`、`cwd`、`original_cwd`、`mode`、`task`、`resume_of`、`session_id`、`ok`、`is_error`、`error_code`、`duration_s`、`queue_duration_s`、`usage`、`total_cost_usd`、`transcript`、`events` 等）。
+- `claude-worker list --json` 返回 `{"count": N, "calls": [...]}`，支持 `--caller`、`--status success|failed`、`--limit`、`--full`。
+- `claude-worker show <sid> --json` 返回 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results`；支持唯一前缀。
+
+## 11. 权限边界（允许启动目录 / 允许读取文件 / 允许外发内容）
+
+三个概念区分开：
+
+- **允许在哪个目录启动**：`allowed_roots`，realpath 前缀校验（防 `..` 和符号链接逃逸）。
+- **允许读取哪些文件**：默认只读工具 `Glob/Grep/Read` 只在工作目录/附加目录内无需审批；外部路径在 `--permission-prompts none` 下自动被拒。另外对 `deny_paths` / `extra_deny_paths` / `deny_name_globs` 做两层拦截：Claude Code 官方 `permissions.deny` 的 `Read(...)` 规则（进程级 `--settings`，不改用户全局配置）+ `PreToolUse` hook 按实际 `tool_input` 路径（含 realpath）判断（Glob 拒绝绝对路径和 `..` 遍历模式）。默认拒绝 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.config/gcloud`、`~/.config/gh`、`~/.kube`、`~/.docker`、`.netrc`、`.git-credentials`、`.gitconfig`、`.config/git`、`.npmrc`、`.pypirc`、`.pgpass`、shell history、`~/.claude`、`~/.config/claude-worker/sync.env`、审计目录本身，以及 `.env*`、`*.pem`、`*.key`、`id_rsa*` 等文件名模式。
+- **允许将哪些内容发送给外部模型**：Worker 的模型与网关由 Claude Code 配置决定（本机为 DeepSeek）；任务文本、读取的文件内容和工具结果都会发送给该外部模型。wrapper 只能按路径/文件名做合理拦截，**不是完整沙箱**：递归 Grep/Glob 在父目录搜索时对子目录的过滤依赖 Claude Code 的 deny 规则尽力而为，无法保证 100%；不要把不允许外发的数据交给 Worker。
+
+## 12. 数据外发及隐私说明
+
+详见 [PRIVACY.md](PRIVACY.md)。要点：Worker 使用外部模型服务 → 读到的内容会离开本机；默认隐藏思考内容与脱敏是缓解措施而非绝对保证；审计文件权限 700/600（仅当前用户可读）。
+
+## 13. 错误码
+
+| error_code | 含义 | 退出码 |
+|---|---|---|
+| `INVALID_CONFIG` | 配置文件解析/校验失败（含行号） | 2 |
+| `INVALID_ARGS` | 参数错误 / 缺任务 | 2 |
+| `INVALID_CWD` | cwd 不存在/非法/无法确定历史会话原始目录（需显式 `--cwd`） | 2 |
+| `CWD_NOT_ALLOWED` | cwd 不在 allowed_roots 内（含符号链接逃逸） | 2 |
+| `WRITE_DISABLED` | 请求 `--write` 但 `allow_write=false` | 2 |
+| `WRITE_LOCK_BUSY` | 同目录已有写者 | 2 |
+| `INVALID_SESSION` | session_id 非法 | 2 |
+| `SESSION_NOT_FOUND` | show/resume 找不到会话 | 2 |
+| `SESSION_AMBIGUOUS` | show 前缀匹配多个会话 | 2 |
+| `SESSION_BUSY` | 同一会话正在被另一个 resume 使用 | 2 |
+| `QUEUE_TIMEOUT` | 等待并发槽位超时 | 2 |
+| `BINARY_NOT_FOUND` | 找不到 claude 可执行文件 | 2 |
+| `AUDIT_ERROR` | 状态/审计目录异常（符号链接、非本人所有、权限无法收紧等） | 2 |
+| `TOTAL_TIMEOUT` | 总超时 | 1 |
+| `STALL_TIMEOUT` | 无实质进展超时（心跳不算进展） | 1 |
+| `MODEL_ERROR` | Worker 返回 is_error 或非零退出 | 1 |
+| `RESULT_MISMATCH` | 没有收到 result 事件 | 1 |
+| `SESSION_ID_MISMATCH` | resume 请求的 session_id 与底层返回不一致 | 1 |
+| `INTERRUPTED` | wrapper 收到 SIGINT/SIGTERM，已清理子进程组 | 1 |
+| `INTERNAL_ERROR` | 未预期异常（仍保证输出合法 JSON） | 3 |
+
+审计写入失败不会把成功的模型任务判成失败：JSON 中 `audit_ok:false` / `audit_error` 给出告警，stderr 也输出 `audit warning`。
+
+## 14. 常见问题排查
+
+- **`doctor` 报 config FAIL**：按提示的行号和原因修 `~/.config/claude-worker/config.toml`；注意布尔值不要加引号。
+- **`claude binary not found`**：`which claude` 确认 PATH；或配置 `binary` 绝对路径；升级 Claude Code 后先跑 `claude-worker doctor`。
+- **认证 / 401 / 模型异常**：确认 Claude Code 自己能跑（`claude -p "ok" --output-format json`）；wrapper 复用 `~/.claude/settings.json` 的模型与凭据。
+- **超时**：调大 `total_timeout_s`/`stall_timeout_s` 或拆小任务；`CLAUDE_CODE_EFFORT_LEVEL` 太高会变慢。心跳不断但无进展也会触发 `STALL_TIMEOUT`（设计如此）。
+- **读敏感文件被拒**：这是预期行为（permissions.deny 或 `__guard` hook）；确需读取时修改 `deny_paths`/`extra_deny_paths`，但请先评估数据外发风险。
+- **找不到历史**：`claude -p` 会话不进 Claude Code 历史选择器；看 `transcripts/` 或 `claude --resume <id>`。
+- **skill 未被触发**：显式提 `claude-worker`；或把规则写进调用方的 `CLAUDE.md`/`AGENTS.md`。
+
+## 15. 版本升级及回滚
+
+- 升级前先备份现有 `claude-worker`、`config.toml`、两份 `SKILL.md`（例如备份到 `~/.local/state/claude-worker/backups/pre-<版本>-<日期>/`，目录 700、文件 600）。
+- 升级步骤：`git pull`（或同步仓库）→ `./install.sh` → `claude-worker doctor` → 跑一次最小只读调用。`doctor --json` 用于自动化验收。
+- 回滚：把备份文件拷回 `~/.local/bin/claude-worker`、`~/.config/claude-worker/config.toml`、两处 `SKILL.md`（或 `git checkout <旧提交>` 后重跑 `install.sh`），再执行 `claude-worker doctor`。审计记录/会话文件不会被升级删除。
+
+## 16. 在 Codex / Claude Code 中调用 Skill
+
+- Claude Code：全局 skill 位于 `~/.claude/skills/claude-worker/SKILL.md`，会话启动时自动发现；可以自然语言触发（“用 claude-worker / 调用 Claude 作为子代理 / 让 DeepSeek 帮忙分析 / 委派给子代理”等），或输入 `/claude-worker` 显式加载。
+- Codex：读取 `~/.agents/skills/claude-worker/SKILL.md`（可选的 `agents/openai.yaml` 提供 `display_name`、`short_description`、`default_prompt` 界面元数据）；用 `/skills` 或 `$claude-worker` 显式调用，或按描述隐式触发（Codex 各版本行为略有差异）。是否在 VS Code 插件设置页显示独立条目由 Codex 扩展决定，这里无法保证；以 `$claude-worker` / `/skills` 入口为准。
+- 调用方需要能执行 `/home/mhr23/.local/bin/claude-worker`（或本机对应绝对路径）；若权限模式要求审批，首次需放行。
+
+### 贴近科研场景的示例
+
+```bash
+# 1) 分析 OpenFOAM 边界条件字典
+claude-worker run --cwd /path/to/case --caller codex \
+  "只读检查 0/U、0/T、0/p 的边界条件类型与参数，列出每个 patch 的设置（文件路径:行号），指出与 constant/polyMesh/boundary 不一致之处。"
+
+# 2) 检查 hy2Foam 求解器变量调用链
+claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration --caller claude-code \
+  "只读追踪 hy2Foam 中反应源项相关变量的定义与调用链，列出类/函数/成员变量及 文件:行号，区分源码事实与推断。"
+
+# 3) 比较两个算例的字典配置
+claude-worker run --cwd /mnt/sdb/mhr23 --caller codex \
+  "只读比较算例 A 与 B 的 system/controlDict、fvSchemes、fvSolution，列出差异字段及文件路径:行号。"
+
+# 4) 检查计算发散日志
+claude-worker run --cwd /path/to/case --caller claude-code \
+  "只读检查 log 文件（用 Grep 定位发散/残差突增），找出首次异常的时间步与对应变量，给出证据行号。"
+
+# 5) 三个 Worker 分别分析质量、动量、能量方程（并发）
+claude-worker run --cwd /path/to/src --caller codex "只读分析质量守恒方程实现…" &
+claude-worker run --cwd /path/to/src --caller codex "只读分析动量方程实现…" &
+claude-worker run --cwd /path/to/src --caller codex "只读分析能量方程实现…" &
+wait
+```
 
 ## 同步 GitHub（可选）
 
-本仓库自带一个同步脚本，适合把私有/公开仓库作为多机备份或团队共享源：
-
 ```bash
-# 把仓库放在 ~/git/claude-worker，install.sh 已把 claude-worker-sync 软链到 ~/.local/bin
-# 需要代理或私有令牌时，反注释/创建 ~/.config/claude-worker/sync.env（不上传）：
+# 仓库放 ~/git/claude-worker，claude-worker-sync 可收到 ~/.local/bin
 cat > ~/.config/claude-worker/sync.env <<'EOF'
 export https_proxy=http://127.0.0.1:17890
 export http_proxy=http://127.0.0.1:17890
-export HTTPS_PROXY=http://127.0.0.1:17890
-export HTTP_PROXY=http://127.0.0.1:17890
 EOF
-
-# 定时每分钟同步（本机改动 commit+push；GitHub 上改动 pull --rebase 到本地）
 (crontab -l 2>/dev/null; echo "* * * * * $HOME/.local/bin/claude-worker-sync >> $HOME/.local/state/claude-worker/sync.log 2>&1") | crontab -
 ```
 
-同步脚本的行为：有本地改动就提交；有远端改动就 `pull --rebase`（冲突则 `rebase --abort` 并在 `sync.log` 里记 ERROR，不强推）；本地领先就 push。凭据建议用 fine-grained PAT 写入 `~/.git-credentials`（`chmod 600`），脚本和仓库都不保存令牌。`config.toml`、`sync.env`、`.git-credentials` 与 `~/.local/state/` 都不进仓库。
+同步脚本：有本地改动就提交；有远端改动就 `pull --rebase`（冲突则中止并记日志，不强推）；本地领先就 push。`config.toml`、`sync.env`、`.git-credentials`、`~/.local/state/` 都不进仓库。
 
-## 安全模型
+## 测试
 
-- 默认只读靠**工具集合硬限制**实现（`--tools Read,Grep,Glob`），不依赖提示词；没有 `Bash` 就不会误启长任务，没有 `Agent` 就不会递归。
-- `--cwd` 必须通过白名单 realpath 校验；符号链接和 `..` 绕不出去。
-- `--permission-prompts none`：任何需要人工弹窗确认的动作自动拒绝，不会挂起。
-- 不受信任的仓库/目录里有 `.claude/settings.json` hooks 时，`claude -p` 默认仍会加载（官方行为）；只对可信目录使用 worker。
-- 调用方只应该通过本脚本调用，不要绕过它直接 `claude -p`。
+```bash
+python3 -m unittest tests.test_claude_worker -v
+```
 
-## 常见问题
-
-- **`claude binary not found`**：`which claude` 确认 CLI 在 PATH；或在配置里设 `binary = "/abs/path/to/claude"`。
-- **认证失败 / 401**：先确认 Claude Code 本身能跑（例如 `claude -p "ok" --output-format json`）；本工具复用 `~/.claude/settings.json` 的模型与凭据。
-- **总是超时**：调大 `total_timeout_s` / `stall_timeout_s`，或拆小任务；`effort` 太高会明显变慢。
-- **skill 没被调用**：显式提 `claude-worker`；或把规则写进调用方的 `CLAUDE.md` / `AGENTS.md`；不同工具启用 skill 的方式略有差异（Gemini 激活时可能要求人工确认）。
-- **找不到会话历史**：`-p` 会话不进 Claude Code 历史选择器；看 `~/.local/state/claude-worker/transcripts/` 里的 HTML，或 `claude --resume <id>`。
+离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身）覆盖配置严格校验、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、HTML 转义与脱敏、list/show、doctor 异常等；不产生真实模型请求。
 
 ## License
 

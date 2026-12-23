@@ -1,30 +1,40 @@
-# claude-worker configuration example.
+# claude-worker configuration example (v1.2.0).
 # Copy to ~/.config/claude-worker/config.toml and edit.
-# Flat "key = value" TOML subset (strings in double quotes, ints, bools, arrays).
+# Flat "key = value" TOML subset: strings in double quotes, ints/floats, bools, arrays.
+# Inline comments (#) are allowed outside quoted strings.
 
-# 0 = no global limit (run as many as callers request, in parallel).
-# Set to N > 0 to allow at most N concurrent workers; extra calls wait in FIFO.
-max_concurrent = 0
-queue_timeout_s = 3600
+# Concurrency: 0 = unlimited; N > 0 = at most N concurrent workers, others wait
+# on the shared slot pool (competitive slot acquisition, not strict FIFO).
+max_concurrent = 4
+queue_timeout_s = 300
 
-# Working directories a worker may run in (realpath prefix check). "~" = your home.
-# Add more absolute paths as needed, e.g. ["~", "/data/projects"].
+# Working directories a worker may be launched in (realpath prefix check).
+# "~" = your home directory. Add absolute paths as needed, e.g. ["~", "/data/projects"].
 allowed_roots = ["~"]
 
-total_timeout_s = 1800
-stall_timeout_s = 600
+total_timeout_s = 900
+stall_timeout_s = 180
 
-# Writable mode is off by default. When enabled, `--write` gives file-edit tools
-# (Read/Edit/Write/Grep/Glob, acceptEdits) and takes a per-cwd writer lock.
-# Shell (Bash) is never exposed.
+# Writable mode is off by default. When enabled, --write exposes file edit tools
+# (no Bash) and takes a per-cwd writer lock. Must be an unquoted boolean.
 allow_write = false
 max_depth = 3
 
-# Empty = auto-detect newest VS Code extension binary / PATH "claude";
-# otherwise absolute path to the Claude Code executable.
+# Empty = auto-detect newest VS Code extension binary / PATH claude.
 binary = ""
 default_model = ""
 default_effort = ""
+# 0 = no default budget; forwarded to --max-budget-usd when > 0.
+default_budget_usd = 0
+
+# Sensitive paths the worker must not read (absolute or ~/...). Enforced by
+# per-run Claude Code Read deny rules plus a PreToolUse hook guard.
+deny_paths = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.config/gh", "~/.kube", "~/.docker", "~/.netrc", "~/.git-credentials", "~/.gitconfig", "~/.config/git", "~/.npmrc", "~/.pypirc", "~/.pgpass", "~/.bash_history", "~/.zsh_history", "~/.claude", "~/.config/claude-worker/sync.env"]
+extra_deny_paths = []
+deny_name_globs = [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".pgpass", "credentials", "credentials.json", "service-account*.json"]
+
+# Privacy: model internal reasoning is not persisted/displayed by default.
+log_thinking = false
 
 # Retention / log caps (MiB)
 events_total_cap_mb = 1024
@@ -33,7 +43,7 @@ calls_index_cap_mb = 8
 session_events_cap_mb = 50
 transcript_max_mb = 4
 
-# Per-string truncation (characters / KiB)
+# Truncation thresholds
 event_str_max_chars = 16384
 event_line_max_kb = 64
 transcript_tool_result_max_kb = 32
