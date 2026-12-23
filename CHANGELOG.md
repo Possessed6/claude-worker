@@ -1,5 +1,94 @@
 # Changelog
 
+## v1.3.0 — 2026-12-24
+- Continuous simulation monitoring (`claude-worker monitor ...`, detached read-only daemon):
+  - Commands: `start`, `status`, `report`, `ask`, `update`, `pause`, `resume`, `recover`,
+    `stop`, `list`; JSON (`--json`) and readable text output; per-monitor directory
+    `monitors/<id>/` under the 700/600 state tree (`state.json`, `spec.json`,
+    `events.jsonl`, `outbox.jsonl`, `reports/`, `inbox/`, `replies/`, `acks/`).
+  - Default deterministic monitoring interval 120 s, normal report interval 900 s,
+    control poll 1 s. Configurable stop conditions: `--duration-s`, `--max-checks`,
+    OpenFOAM-style `--end-pattern` (default `^\s*End\s*$`, overridable),
+    `--pid` liveness (read-only /proc check), `--stop-on-status`, `--stop-on-fatal`,
+    manual stop. Monitoring is detached (new session), survives caller exits, and never
+    signals/modifies/starts/stops the simulation; `stop --force` only targets the
+    verified monitor daemon process.
+  - Incremental log reading by byte offset/inode/partial-line buffer: no repeated
+    from-start reads; records read ranges; handles rotation (rename/replacement),
+    truncation, disappearance/reappearance, partial-line completion, time rollback,
+    pause gaps and monitor restart gaps as coverage gaps with generations/run segments.
+    Parallel/interleaved or multiple logs are processed line-by-line with source path,
+    generation, physical line number and byte offset.
+  - Scientific monitoring: built-in extraction of OpenFOAM `Time`, `Iteration`,
+    `deltaT`, `Courant Number`, residual initial/final values (min/max/last/trend/
+    non-monotonic/unchanged samples/ratios), `min/max(field)` extrema,
+    `ExecutionTime`, warnings, bounding/clipping, negative/unphysical markers,
+    NaN/Inf, FPE/FOAM FATAL ERROR, with zero invented universal thresholds. Optional
+    user rules JSON (`--rules`) supplies arbitrary metric regexes, units, explicit
+    min/max bounds/severity, and phase patterns for custom coupling/interface heat
+    flux/mass flow/conservation/round metrics; missing configured metrics are reported
+    as unavailable/unknown, never fabricated. Evidence records preserve first/latest
+    time, source/line/offset, snippet, value/unit/sign, extremes, count, duration,
+    recovered state; intermediate anomalies remain visible after recovery and overall
+    severity never silently returns to normal.
+  - Severity levels normal/note/abnormal/critical/unknown; monitor failures and model
+    analysis failures are reported separately from simulation status; coverage gaps,
+    unparsed lines, unknowns, facts/inferences/limitations and evidence index are kept.
+    Layered reports: brief text/JSON summary vs `--full` complete evidence; report
+    history files and append-only events/outbox preserve evidence.
+  - Active generation and bidirectional local communication: daemon independently
+    generates reports and immediate anomaly/recovery/final/outbox entries; Codex/host
+    receives them via cursor/long-poll `monitor report <id> --since-seq N --wait S`
+    (low-cost pull, no external service). `monitor ask` writes an inbox request and
+    the daemon answers deterministically from status/evidence at its next control
+    poll, continuing monitoring afterwards; `update` changes intervals/stop conditions/
+    logs/rules live; `pause`/`resume` stop and restart reading without loss; `stop`
+    writes a final report. Optional `--model-analysis` (off by default, requires
+    `--max-model-requests`, optional `--budget`/`--model-timeout-s`) invokes the
+    existing read-only worker, records request/time/usage/cost, and never claims token
+    savings percentages. No real model request is made by default.
+  - Crash/restart recovery: per-monitor `daemon.lock` flock and start lock prevent
+    duplicate monitors; `status` reports interrupted/stale state; `recover` /
+    `resume` restart from persisted offsets without duplicate line counts and emit a
+    recovery report and interruption gap; `stop` safely finalizes a stale monitor.
+    Honest limitation: no verified push-wake channel into a closed Codex session and
+    no system service/crontab installed; after host reboot run `monitor recover`
+    (or `monitor recover --all`). Receive reports via `report --since-seq --wait`.
+- Reliability fixes (v1.2.8):
+  - Unified session identity resolution across events, session meta, calls, init/
+    result, historical cwd recovery, show/resume: `session_id`/`sessionId` aliases
+    accepted when consistent; both non-empty must agree; null/empty treated as absent
+    legacy; non-string invalid; duplicate JSON identity keys rejected with physical
+    line diagnostics; relative/NUL `original_cwd` rejected; wrong/contradictory meta
+    fails closed without starting a Worker, using wrong cwd/add_dirs or overwriting
+    metadata; contradictory call records are not used for cwd recovery or matching.
+  - Order-independent call_id/init-inherited result association: all explicit and
+    inherited candidate evidence for a call is collected before assignment; multiple
+    ambiguous candidates (including duplicate init segments returning different
+    results) force `uncertain`, preserve every candidate in `unassigned_results`,
+    emit complete conflict diagnostics at result/init/call physical lines, and no
+    tentative assignment overrides forced uncertainty. Added `association_source`
+    (`explicit_call_id`, `init_call_id_inherited`, `legacy_inferred`, `unverified`)
+    and `verified` fields on `call_results`/`unassigned_results`.
+  - Physical-line diagnostics for multi-line meta identity fields, duplicate keys,
+    invalid/unparseable meta (explicit `line unknown` when exact location cannot be
+    determined), calls identity contradictions, and cross-file conflicts including
+    related event/init/call physical lines.
+  - First creation of an events file no longer leaves an empty file behind when
+    `flock` fails (exclusive create + inode-checked cleanup; existing files remain
+    untouched). `show` includes calls records referenced by event call_id even when
+    their own session identity is wrong, so cross-file conflicts are surfaced.
+- Tests: 94 offline tests (new: v1.2.8 meta alias/duplicate-key/multiline/relative
+  diagnostics, calls alias/contradiction/cwd refusal, order-independent duplicate
+  inherited call_id + source fields, new events flock no-empty-file, P2 cross-file
+  diagnostics; monitor lifecycle/incremental offsets/long-poll/ask/pause/resume/
+  update/stop, scientific preset scenarios (residual-decreasing energy anomaly,
+  recovered NaN, sign-flux, coupling/local-extreme/warning), rotation/truncation/
+  rollback/partial/fatal-continue, crash recovery/duplicate-start/no leftover daemon,
+  validation/security/pid isolation/normal-end/abnormal-pid/stale-stop, parallel
+  monitors/alert dedup/opt-in model analysis/budget and model failure isolation).
+  All monitor tests use the offline fake CLI; no real model requests.
+
 ## v1.2.7 — 2026-12-24
 - Stability fixes from v1.2.6 acceptance:
   - Unified session identity validation (`inspect_session_meta` / `require_valid_session_meta`):

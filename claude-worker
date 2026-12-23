@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """claude-worker: delegate tasks to a headless Claude Code session (read-only by default).
 
-Subcommands: run (default), resume, show, list, doctor.
+Subcommands: run (default), resume, show, list, doctor, monitor (continuous read-only monitoring).
 Python 3 standard library only (3.10+).
 """
 
@@ -30,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.7"
+VERSION = "1.3.0"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
