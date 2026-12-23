@@ -241,20 +241,15 @@ def _extract_call_session_identity(rec, current_sid=None):
 
 
 def _json_loads_collect_identity_dups(text):
-    """json.loads while collecting duplicate identity keys in any object."""
-    dups = []
+    """json.loads plus duplicate TOP-LEVEL identity key detection.
 
-    def hook(pairs):
-        d = {}
-        seen = set()
-        for k, v in pairs:
-            if isinstance(k, str) and k in IDENTITY_JSON_KEYS and k in seen:
-                dups.append(k)
-            seen.add(k)
-            d[k] = v
-        return d
-
-    obj = json.loads(text, object_pairs_hook=hook)
+    Identity keys are object-level fields; duplicate keys inside nested
+    payloads (e.g. arbitrary add_dirs entries) are not identity conflicts of
+    the record and must not be reported at an unrelated top-level line.
+    """
+    obj = json.loads(text)
+    lines = _json_top_level_key_lines(text)
+    dups = [k for k in IDENTITY_JSON_KEYS if len(lines.get(k) or []) > 1]
     return obj, sorted(set(dups))
 
 
@@ -4685,6 +4680,20 @@ def _monitor_parse_rules_data(data, rp):
             "version": version, "description": data.get("description")}
 
 
+def _monitor_rules_definition_sha(parsed):
+    """Semantic fingerprint of rule definitions (version + metrics/phases bounds)."""
+    metrics = []
+    for m in (parsed or {}).get("metrics") or []:
+        metrics.append({k: m.get(k) for k in (
+            "name", "pattern", "value_group", "unit", "min", "max", "severity")})
+    phases = [{"name": ph.get("name"), "pattern": ph.get("pattern")}
+              for ph in (parsed or {}).get("phases") or []]
+    payload = {"version": (parsed or {}).get("version"),
+               "metrics": metrics, "phases": phases}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _monitor_load_rules(path, cfg):
     if not path:
         return {"path": None, "metrics": [], "phases": [], "version": None}
@@ -4808,6 +4817,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         last_known = {
             "sha256": prev.get("sha256"), "version": prev.get("version"),
             "version_id": prev.get("version_id"),
+            "definition_sha256": prev.get("definition_sha256"),
             "rule_names": list(prev.get("rule_names") or []),
             "requirements": prev.get("requirements") or [],
             "generation": prev.get("generation"),
@@ -4816,6 +4826,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         info = {
             "required": False, "path": None, "status": "unconfigured",
             "error": None, "sha256": None, "version": None, "version_id": None,
+            "definition_sha256": None,
             "mtime": None, "size": None, "checked_at": now_iso,
             "loaded_at": prev.get("loaded_at"), "generation": prev_gen,
             "rule_names": [], "requirements": [], "last_known": last_known,
@@ -4831,6 +4842,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
     raw_bytes = None
     sha = None
     version = None
+    definition_sha = None
     mtime = None
     size = None
     if cfg_error:
@@ -4867,6 +4879,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
                     parsed = _monitor_parse_rules_data(data, rp)
                     sha = hashlib.sha256(raw_bytes).hexdigest()
                     version = parsed.get("version")
+                    definition_sha = _monitor_rules_definition_sha(parsed)
             except FileNotFoundError:
                 status = "missing"
                 error = f"monitor rules file missing: {rp}"
@@ -4886,10 +4899,20 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
     prev_sha = prev.get("sha256")
     prev_version = prev.get("version")
     prev_path = prev.get("path")
+    if prev_status == "ok":
+        prev_def = prev.get("definition_sha256") or prev_sha
+    else:
+        lk_prev = prev.get("last_known") or {}
+        prev_def = lk_prev.get("definition_sha256") or lk_prev.get("sha256")
+    definition_changed = bool(status == "ok" and prev_def is not None
+                              and definition_sha != prev_def)
     if status == "ok":
-        changed_content = (
-            prev_status != "ok" or prev_sha != sha or prev_path != rp
-            or (prev_version != version) or prev_gen == 0)
+        if prev_status == "ok":
+            changed_content = (
+                prev_sha != sha or prev_path != rp or prev_version != version
+                or definition_changed)
+        else:
+            changed_content = (prev_status is not None and definition_changed)
         status_changed = prev_status != "ok" or changed_content
         need_bump = (explicit or changed_content or prev_status != "ok"
                      or prev_gen == 0)
@@ -4912,6 +4935,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         info = {
             "required": True, "path": rp, "status": "ok", "error": None,
             "sha256": sha, "version": version, "version_id": version_id,
+            "definition_sha256": definition_sha,
             "mtime": mtime, "size": size, "checked_at": now_iso,
             "loaded_at": now_iso if need_bump else (prev.get("loaded_at") or now_iso),
             "generation": gen, "rule_names": rule_names,
@@ -4921,20 +4945,29 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         compiled["_generation"] = gen
         compiled["_version"] = version_id
         compiled["_sha256"] = sha
-        if gen != prev_gen:
+        if gen != prev_gen and definition_changed:
+            new_rule_names = set(rule_names)
             for a in state.get("anomalies") or []:
                 if (a.get("kind") == "rule_violation" and not a.get("recovered")
+                        and not a.get("rule_superseded")
                         and a.get("rule_generation") not in (None, gen)):
-                    a["rule_superseded"] = True
-                    a["rule_superseded_at"] = now_iso
-                    a["rule_superseded_by_generation"] = gen
+                    rname = a.get("rule") or a.get("metric")
+                    if rname in new_rule_names:
+                        a["rule_superseded"] = True
+                        a["rule_superseded_at"] = now_iso
+                        a["rule_superseded_by_generation"] = gen
         state["rules"] = info
         state["rule_metric_names"] = rule_names
         state["rules_generation"] = gen
         if status_changed or explicit:
-            kind = ("rules_restored" if prev_status in ("missing", "invalid", "denied",
-                                                         "unreadable")
-                    else ("rules_changed" if changed_content or explicit else None))
+            if prev_status is None:
+                kind = None
+            elif prev_status in ("missing", "invalid", "denied", "unreadable"):
+                kind = "rules_restored"
+            elif changed_content or definition_changed or explicit:
+                kind = "rules_changed"
+            else:
+                kind = None
             if kind:
                 gap = _monitor_append_gap(
                     state, rp, kind,
@@ -4959,12 +4992,14 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
     info = {
         "required": True, "path": rp, "status": status, "error": error,
         "sha256": None, "version": None, "version_id": None,
+        "definition_sha256": None,
         "mtime": mtime, "size": size, "checked_at": now_iso,
         "loaded_at": prev.get("loaded_at"), "generation": gen,
         "rule_names": rule_names, "requirements": prev.get("requirements") or [],
         "last_known": last_known or ({
             "sha256": prev.get("sha256"), "version": prev.get("version"),
             "version_id": prev.get("version_id"),
+            "definition_sha256": prev.get("definition_sha256"),
             "rule_names": prev.get("rule_names") or [],
             "requirements": prev.get("requirements") or [],
             "generation": prev.get("generation")} if prev.get("sha256") else None),
@@ -5421,7 +5456,7 @@ def _monitor_metric_stat_update(m, raw_token, at, unit, extra=None):
 def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset,
                            now, extra=None, generation=None, rule_generation=None,
                            source_unit=None, column=None, line_segment=None,
-                           rule=None):
+                           rule=None, multi_match=False):
     if not isinstance(name, str) or not name:
         return None
     fs = state.get("files", {}).get(source)
@@ -5472,7 +5507,8 @@ def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset
     if source_unit:
         at["source_unit"] = source_unit
     res = _monitor_metric_stat_update(m, raw_token, at, unit, extra=extra)
-    unit_key = source_unit or (f"col:{column}" if column is not None else "default")
+    unit_key = source_unit or (
+        f"col:{column}" if (multi_match and column is not None) else "default")
     by_unit = m.setdefault("by_unit", {})
     if len(by_unit) >= 64 and unit_key not in by_unit:
         unit_key = "_overflow"
@@ -5530,35 +5566,48 @@ def _monitor_rebuild_metrics_view(state):
     elif len(nonempty) == 1:
         state["metrics"] = copy.deepcopy(nonempty[0][1])
     else:
+        def merge_stat_fields(dst, stat):
+            for k in ("count", "finite_count", "nonfinite_count", "invalid_count"):
+                dst[k] = int(dst.get(k, 0)) + int(stat.get(k, 0))
+            if stat.get("min") is not None and (
+                    dst.get("min") is None or stat["min"] < dst["min"]):
+                dst["min"] = stat["min"]
+                dst["min_at"] = stat.get("min_at")
+            if stat.get("max") is not None and (
+                    dst.get("max") is None or stat["max"] > dst["max"]):
+                dst["max"] = stat["max"]
+                dst["max_at"] = stat.get("max_at")
+            if stat.get("last_at") and (
+                    not dst.get("last_at")
+                    or str(stat["last_at"].get("at", ""))
+                    >= str(dst["last_at"].get("at", ""))):
+                dst["last"] = stat.get("last")
+                dst["last_at"] = stat.get("last_at")
+                dst["last_raw"] = stat.get("last_raw")
+                dst["last_is_finite"] = stat.get("last_is_finite")
+                dst["trend"] = stat.get("trend")
         agg = {}
         for src, mdict in nonempty:
             for name, stat in mdict.items():
                 if name not in agg:
                     a = copy.deepcopy(stat)
                     a["by_source"] = {src: copy.deepcopy(stat)}
-                    if isinstance(a.get("by_unit"), dict):
-                        a["by_unit"] = copy.deepcopy(a["by_unit"])
+                    a["by_unit"] = {}
                     agg[name] = a
-                    continue
-                a = agg[name]
-                a["count"] = int(a.get("count", 0)) + int(stat.get("count", 0))
-                a["finite_count"] = int(a.get("finite_count", 0)) + int(stat.get("finite_count", 0))
-                a["nonfinite_count"] = int(a.get("nonfinite_count", 0)) + int(stat.get("nonfinite_count", 0))
-                a["invalid_count"] = int(a.get("invalid_count", 0)) + int(stat.get("invalid_count", 0))
-                if stat.get("min") is not None and (a.get("min") is None or stat["min"] < a["min"]):
-                    a["min"] = stat["min"]
-                    a["min_at"] = stat.get("min_at")
-                if stat.get("max") is not None and (a.get("max") is None or stat["max"] > a["max"]):
-                    a["max"] = stat["max"]
-                    a["max_at"] = stat.get("max_at")
-                # keep latest last by last_at.at string if available
-                if stat.get("last_at") and (not a.get("last_at") or
-                                            str(stat["last_at"].get("at", "")) >=
-                                            str(a["last_at"].get("at", ""))):
-                    a["last"] = stat.get("last")
-                    a["last_at"] = stat.get("last_at")
-                    a["trend"] = stat.get("trend")
-                a.setdefault("by_source", {})[src] = copy.deepcopy(stat)
+                else:
+                    a = agg[name]
+                    merge_stat_fields(a, stat)
+                    a.setdefault("by_source", {})[src] = copy.deepcopy(stat)
+                units = a.setdefault("by_unit", {})
+                for uk, ust in (stat.get("by_unit") or {}).items():
+                    if uk not in units:
+                        ua = copy.deepcopy(ust)
+                        ua["by_source"] = {src: copy.deepcopy(ust)}
+                        units[uk] = ua
+                    else:
+                        ua = units[uk]
+                        merge_stat_fields(ua, ust)
+                        ua.setdefault("by_source", {})[src] = copy.deepcopy(ust)
         state["metrics"] = agg
     return state["metrics"]
 
@@ -5579,6 +5628,15 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
         raw_val = str(value)
     snippet = truncate_text(redact_text(str(snippet or "")), MONITOR_MAX_SNIPPET_CHARS)
     message = truncate_text(redact_text(str(message or "")), 2000)
+    src_fs = (state.get("files") or {}).get(source)
+    if isinstance(src_fs, dict):
+        ctx_physical_time = src_fs.get("physical_time")
+        ctx_iteration = src_fs.get("iteration")
+        ctx_phase = src_fs.get("phase")
+    else:
+        ctx_physical_time = state.get("physical_time")
+        ctx_iteration = state.get("iteration")
+        ctx_phase = state.get("phase")
     active = None
     for a in reversed(state.get("anomalies") or []):
         if a.get("key") == key and not a.get("recovered"):
@@ -5599,8 +5657,9 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
         active["last_column"] = column
         active["last_source_unit"] = source_unit
         active["last_evidence_path"] = evidence_path
-        active["last_physical_time"] = state.get("physical_time")
-        active["last_iteration"] = state.get("iteration")
+        active["last_physical_time"] = ctx_physical_time
+        active["last_iteration"] = ctx_iteration
+        active["last_phase"] = ctx_phase
         active["duration_s"] = round(max(0.0, now - float(active.get("first_seen_epoch", now))), 3)
         if safe_value is not None:
             active["min_value"] = min(active["min_value"], safe_value) \
@@ -5660,8 +5719,8 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
             "evidence_path": evidence_path or source,
             "last_evidence_path": evidence_path or source,
             "rule_generation": rule_generation, "rule_version": rule_version,
-            "physical_time": state.get("physical_time"),
-            "iteration": state.get("iteration"), "phase": state.get("phase"),
+            "physical_time": ctx_physical_time,
+            "iteration": ctx_iteration, "phase": ctx_phase,
             "snippet": snippet, "first_snippet": snippet, "last_snippet": snippet,
             "recovered": False, "recovered_at": None, "duration_s": 0.0,
         }
@@ -5695,8 +5754,8 @@ def _monitor_record_anomaly(state, source, generation, line_no, offset, stream_l
         "evidence_path": evidence_path or source,
         "last_evidence_path": evidence_path or source,
         "rule_generation": rule_generation, "rule_version": rule_version,
-        "physical_time": state.get("physical_time"),
-        "iteration": state.get("iteration"), "phase": state.get("phase"),
+        "physical_time": ctx_physical_time,
+        "iteration": ctx_iteration, "phase": ctx_phase,
         "snippet": snippet, "first_snippet": snippet, "last_snippet": snippet,
         "recovered": False, "recovered_at": None,
         "recovered_at_epoch": None, "recovered_source": None,
@@ -5928,7 +5987,8 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         mu = _monitor_update_metric(
             state, name, token, unit, source, line_no, byte_offset, now,
             generation=gen, rule_generation=rule_gen, source_unit=source_unit,
-            column=column, line_segment=line_segment, rule=rule)
+            column=column, line_segment=line_segment, rule=rule,
+            multi_match=multi_match)
         out["recognized"] = True
         if mu is None:
             return
@@ -6008,6 +6068,13 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         out["recognized"] = True
         matched_metric = True
         if parsed and val is not None and math.isfinite(val):
+            recovered_time = _monitor_recover_anomaly(
+                state, "non_finite", source, "physical_time", now,
+                source_line={"line": line_no, "offset": byte_offset}, value=val,
+                value_raw=str(tok), reason="finite Time observed in same generation",
+                generation=gen)
+            for r in recovered_time:
+                out.setdefault("recovered_events", []).append(r)
             prev = fs.get("physical_time")
             if prev is not None and val < float(prev) - 1e-12 * max(1.0, abs(float(prev))):
                 fs["time_rollbacks"] = int(fs.get("time_rollbacks", 0)) + 1
@@ -6873,15 +6940,12 @@ def _monitor_recompute_source_views(state):
         state["end_source"] = sources[0] if state["end_seen"] else None
         state["end_line"] = fs.get("end_line") if state["end_seen"] else None
     else:
-        times = [source_states[p]["physical_time"] for p in sources
-                 if source_states[p]["physical_time"] is not None]
-        iters = [source_states[p]["iteration"] for p in sources
-                 if source_states[p]["iteration"] is not None]
-        phases = [source_states[p]["phase"] for p in sources
-                  if source_states[p]["phase"] is not None]
-        state["physical_time"] = times[-1] if times else None
-        state["iteration"] = iters[-1] if iters else None
-        state["phase"] = phases[-1] if phases else None
+        # Multiple sources have independent clocks/stages; a single top-level
+        # time/iteration/phase would be ambiguous, so per-source values live in
+        # source_states and the aggregate top-level fields are explicitly null.
+        state["physical_time"] = None
+        state["iteration"] = None
+        state["phase"] = None
         if len(ended) == 1:
             state["end_source"] = ended[0]["source"]
             state["end_line"] = ended[0]["line"]
@@ -7048,12 +7112,17 @@ def _monitor_update_derived(state, alive=True, now=None):
         state["coverage_credibility"] = "full" if data_status == "ok" else "unknown"
 
     anomalies = state.get("anomalies") or []
+    # rule_superseded marks a historical rule_violation from an old rule
+    # definition. Historical evidence is retained, but only non-superseded
+    # anomalies drive the current severity. Recovered non-superseded anomalies
+    # remain included (historical severity is not silently cleared by recovery).
+    effective_anomalies = [a for a in anomalies if not a.get("rule_superseded")]
     no_metrics = not bool(state.get("metrics"))
     rules_bad = rules_required and not rules_ok
     missing_rule_obs = bool(missing_rule_observations)
     coverage_bad = bool(state.get("drain_incomplete") or unresolved_tail)
-    if anomalies:
-        sev = max((a.get("severity") for a in anomalies),
+    if effective_anomalies:
+        sev = max((a.get("severity") for a in effective_anomalies),
                   key=lambda s: MONITOR_SEVERITY_RANK.get(s, 0))
         if (sev in ("normal", "note")
                 and (data_status != "ok" or recognized == 0 or no_metrics
@@ -7551,15 +7620,22 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
     if state.get("spec") is not None and state.get("files") is not None:
         _monitor_update_derived(state, alive=(live_status != "interrupted"), now=now)
     anomalies = list(state.get("anomalies") or [])
-    active = [a for a in anomalies if not a.get("recovered")]
-    recovered = [a for a in anomalies if a.get("recovered")]
+    active = [a for a in anomalies
+              if not a.get("recovered") and not a.get("rule_superseded")]
+    recovered = [a for a in anomalies
+                 if a.get("recovered") and not a.get("rule_superseded")]
+    superseded_anomalies = [a for a in anomalies if a.get("rule_superseded")]
     counts = {"note": 0, "abnormal": 0, "critical": 0}
     active_counts = {"note": 0, "abnormal": 0, "critical": 0}
+    superseded_counts = {"note": 0, "abnormal": 0, "critical": 0}
     for a in anomalies:
         sev = a.get("severity")
         if sev in counts:
             counts[sev] += 1
-        if not a.get("recovered") and sev in active_counts:
+        if a.get("rule_superseded"):
+            if sev in superseded_counts:
+                superseded_counts[sev] += 1
+        elif not a.get("recovered") and sev in active_counts:
             active_counts[sev] += 1
     metric_view = _monitor_metrics_view(state, full=full)
     metrics_all = state.get("metrics") or {}
@@ -7908,7 +7984,8 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         f"lines_read={state.get('lines_read_total')} "
         f"recognized_lines={state.get('recognized_lines_total')}",
         f"simulation_status={sim_status} data_status={data_status} severity={severity}",
-        f"anomalies_total={len(anomalies)} active={len(active)} recovered={len(recovered)}",
+        f"anomalies_total={len(anomalies)} active={len(active)} recovered={len(recovered)} "
+        f"superseded={len(superseded_anomalies)}",
         f"end_marker_seen={bool(state.get('end_seen'))} end_sources={state.get('end_sources')} "
         f"time_rollbacks={state.get('time_rollbacks', 0)}",
         f"rules_status={rules_info.get('status')} rules_generation={state.get('rules_generation')} "
@@ -7966,8 +8043,10 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
             "anomalies_total": len(anomalies),
             "anomalies_active": len(active),
             "anomalies_recovered": len(recovered),
+            "anomalies_superseded": len(superseded_anomalies),
             "anomaly_counts_by_severity": counts,
             "active_anomaly_counts_by_severity": active_counts,
+            "superseded_anomaly_counts_by_severity": superseded_counts,
             "focus_anomaly_ids": focus,
         },
         "anomalies": anomalies_out,
@@ -8047,7 +8126,9 @@ def _monitor_brief_text(report, state):
                      f"end_line={ss.get('end_line')} auth_ok={ss.get('authorization_ok')}")
     s = report["summary"]
     lines.append(f"异常: total={s['anomalies_total']} active={s['anomalies_active']} "
-                 f"recovered={s['anomalies_recovered']} counts={s['anomaly_counts_by_severity']} "
+                 f"recovered={s['anomalies_recovered']} "
+                 f"superseded={s.get('anomalies_superseded', 0)} "
+                 f"counts={s['anomaly_counts_by_severity']} "
                  f"active_counts={s['active_anomaly_counts_by_severity']}")
     anomalies = report["anomalies"]
     if anomalies:
@@ -8534,8 +8615,36 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
             continue
         if not isinstance(req, dict):
             continue
-        reqid = str(req.get("id") or "")
+        raw_reqid = req.get("id")
+        reqid = (raw_reqid if isinstance(raw_reqid, str)
+                 and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_reqid) else None)
         typ = req.get("type")
+        if reqid is None:
+            safe_ack = "invalid-" + uuid.uuid4().hex + ".json"
+            try:
+                _monitor_atomic_write_json(root / "acks" / safe_ack, {
+                    "ok": False, "error_code": "INVALID_ARGS",
+                    "error": "monitor request id must match ^[A-Za-z0-9_-]{1,64}$",
+                    "at": _monitor_iso()})
+            except Exception:
+                pass
+            try:
+                os.replace(str(p), str(p) + ".done")
+            except OSError:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            continue
+        for _sub in ("replies", "acks"):
+            _sp = root / _sub
+            if _sp.is_symlink() or not _sp.is_dir():
+                _monitor_append_jsonl(_monitor_events_path(root), {
+                    "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                    "event": "monitor_error", "error_code": "INVALID_MONITOR_STATE",
+                    "message": f"refusing request: {_sub} directory is missing or symlink"})
+                raise WorkerError("INVALID_MONITOR_STATE",
+                                  f"monitor {_sub} directory is not a safe directory")
         processed = state.setdefault("processed_requests", [])
         if reqid and reqid in processed:
             try:
@@ -8672,7 +8781,7 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
             _monitor_save_state(root, state)
         except Exception:
             pass
-        _monitor_atomic_write_json(root / "acks" / f"{reqid or uuid.uuid4().hex}.json", ack)
+        _monitor_atomic_write_json(root / "acks" / f"{reqid}.json", ack)
         try:
             os.replace(str(p), str(p) + ".done")
         except OSError:
@@ -8856,6 +8965,7 @@ def _monitor_daemon_main(cfg, mid):
                 if (_monitor_auth_sig(state) != prev_auth_sig
                         or _monitor_rules_sig(state) != prev_rules_sig):
                     changed = True
+                    _monitor_update_derived(state, alive=True, now=loop_now)
                     state["next_check_at"] = min(
                         float(state.get("next_check_at") or loop_now), loop_now)
                 stop_req, req_changed = _monitor_process_requests(
@@ -8874,6 +8984,7 @@ def _monitor_daemon_main(cfg, mid):
                 if state.get("paused"):
                     state["daemon_last_heartbeat"] = loop_now
                     if changed:
+                        _monitor_update_derived(state, alive=True, now=loop_now)
                         _monitor_save_state(root, state)
                     time.sleep(max(0.02, min(0.2, float(
                         state["spec"].get("control_poll_s") or 1.0))))
@@ -9084,10 +9195,13 @@ def _monitor_status_dict(state, root, alive):
     effective = _monitor_effective_status(state, alive)
     counts = {"note": 0, "abnormal": 0, "critical": 0}
     active_counts = {"note": 0, "abnormal": 0, "critical": 0}
+    superseded_counts = {"note": 0, "abnormal": 0, "critical": 0}
     for a in state.get("anomalies") or []:
         if a.get("severity") in counts:
             counts[a["severity"]] += 1
-            if not a.get("recovered"):
+            if a.get("rule_superseded"):
+                superseded_counts[a["severity"]] += 1
+            elif not a.get("recovered"):
                 active_counts[a["severity"]] += 1
     return {
         "ok": True,
@@ -9114,9 +9228,13 @@ def _monitor_status_dict(state, root, alive):
         "data_status": state.get("data_status"),
         "anomalies_total": len(state.get("anomalies") or []),
         "anomalies_active": len([a for a in (state.get("anomalies") or [])
-                                 if not a.get("recovered")]),
+                                 if not a.get("recovered")
+                                 and not a.get("rule_superseded")]),
+        "anomalies_superseded": len([a for a in (state.get("anomalies") or [])
+                                     if a.get("rule_superseded")]),
         "anomaly_counts": counts,
         "active_anomaly_counts": active_counts,
+        "superseded_anomaly_counts": superseded_counts,
         "physical_time": state.get("physical_time"),
         "iteration": state.get("iteration"),
         "phase": state.get("phase"),
@@ -9281,6 +9399,8 @@ def cmd_monitor_status(args, cfg):
     root = _monitor_root(mid)
     state = _monitor_load_state(root)
     alive = _monitor_daemon_alive(root)
+    if state.get("spec") is not None and state.get("files") is not None:
+        _monitor_update_derived(state, alive=alive, now=_monitor_now())
     obj = _monitor_status_dict(state, root, alive)
     text_lines = [
         f"monitor {mid}: status={obj['status']} alive={alive} paused={obj['paused']} "
@@ -9319,6 +9439,8 @@ def cmd_monitor_list(args, cfg):
                               "error": getattr(e, "message", str(e))})
                 continue
             alive = _monitor_daemon_alive(d)
+            if state.get("spec") is not None and state.get("files") is not None:
+                _monitor_update_derived(state, alive=alive, now=_monitor_now())
             effective = _monitor_effective_status(state, alive)
             items.append({
                 "ok": True, "monitor_id": state.get("id"),
