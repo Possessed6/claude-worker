@@ -3322,7 +3322,7 @@ class TestReliabilityV128(Base):
                 u = sj["unassigned_results"][0]
                 self.assertEqual(u["result"], "RB")
                 self.assertFalse(u["verified"])
-                self.assertIn("corrupt_boundary" if False else "无法可靠关联", u["reason"])
+                self.assertIn("无法可靠关联", u["reason"])
                 self.assertTrue(any(d.get("boundary_effect") ==
                                     "init_call_id_inheritance_interrupted"
                                     for d in sj.get("diagnostics", [])))
