@@ -5486,7 +5486,9 @@ class TestMonitor(Base):
                       and any(a.get("rule_superseded")
                               for a in self.state_of(mid)["anomalies"]), timeout=6)
         st1 = self.state_of(mid)
-        self.assertEqual(st1["severity"], "unknown")
+        # superseded anomaly is not excluded until a fresh compliant observation
+        # exists under the new rule generation; historical abnormal stays effective
+        self.assertEqual(st1["severity"], "abnormal")
         self.assertTrue(st1["rules_observation"]["missing_observations"])
         self.append_bytes(log, "energy = 0.8\n")
         self.wait_for(lambda: self.state_of(mid)["severity"] == "normal"
@@ -5819,8 +5821,9 @@ class TestMonitor(Base):
         nf3 = [a for a in st3["anomalies"] if a.get("kind") == "non_finite"][0]
         self.assertFalse(nf3.get("recovered"))
         self.assertEqual(nf3["source"], src_a)
-        self.assertIsNone(st3["source_states"][src_a]["physical_time"])
+        self.assertEqual(st3["source_states"][src_a]["physical_time"], 1.0)
         self.assertEqual(st3["source_states"][src_b]["physical_time"], 3.0)
+        self.assertNotEqual(st3["source_states"][src_a]["physical_time"], 3.0)
         self.assertIsNone(st3["physical_time"])
         self.mon("stop", mid3, "--wait", "5", "--json")
 

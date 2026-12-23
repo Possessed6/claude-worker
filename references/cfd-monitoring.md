@@ -37,11 +37,11 @@
 
 - rules JSON 顶层可含 `version`（字符串或有限数值）；运行状态记录规则 path、status(`ok|missing|invalid|denied|unreadable|unconfigured`)、error、sha256、version、mtime/size、generation、规则名、需求摘要与 last_known。
 - daemon/CLI 每次检查与请求按当前配置重新校验规则。规则缺失/损坏/拒读/内容变化/版本变化会递增 `rules_generation`，写 `rules_missing`/`rules_invalid`/`rules_denied`/`rules_unreadable`/`rules_changed` gap；首次加载不写虚假的 `rules_changed`。规则缺失/损坏/拒读期间**不得报正常**：若没有其他未恢复异常，整体 severity 为 `unknown`；若已有未恢复的 abnormal/critical 异常，则保持其严重度并在 `unknowns` 列出 `rules_unavailable`/`rule_observations_incomplete`（符合“严重异常不得被后续缺口掩盖”）。失效期间不沿用旧指标值，旧指标归档到 `stale_rule_metrics`。
-- 规则定义指纹由 `version` 与 metrics/phases 的名称、pattern、组、单位、阈值、severity 构成。仅当规则定义**确实变化**、新规则仍包含同名规则时，旧规则违规才标 `rule_superseded`：保留在 `anomalies`/全量报告中（不标 recovered、不删除），但不计入 `anomalies_active`、当前 `severity`、`stop_on_status`/`stop_on_fatal`（新增 `anomalies_superseded` 计数）。规则缺失/损坏/拒读期间不标 superseded；按相同内容恢复也不标 superseded（旧真实违规继续有效）；新规则删除该指标时不标 superseded（不得静默清除）。规则恢复后，当前文件代际必须重新观测每个已配置规则指标，才从 `rules_observation.missing_observations` 消失；此前缺测期间保持 unknown/降级，不用历史值补当前代际。
+- 规则语义指纹按每条规则自身的 name/pattern/value_group/unit/min/max/severity 计算。仅当同名规则自身定义**确实变化**时，该规则的旧代际 `rule_violation` 才标 `rule_superseded`（包括规则修订前已经 `recovered` 的历史违规）：保留在 `anomalies`/全量报告中（不删除、不伪装 recovered）。仅版本号或 phases 变化、规则缺失/损坏/拒读期间、按相同内容恢复、新规则删除该指标时都不标 superseded（旧严重异常继续保留，不得静默清除）。`rule_superseded` 异常只有在当前规则 status=ok、仍包含该规则名、且异常来源在当前 `rules_generation` 已有该规则的新鲜观测后，才从 `anomalies_active`/当前 `severity`/`stop_on_status`/`stop_on_fatal` 排除（计入 `anomalies_superseded`）；尚未重新观测或后续删除该指标时，旧严重异常继续驱动当前 severity，不会因规则编辑链回到 normal。规则恢复/变化后，当前文件代际必须重新观测每个已配置规则指标，才从 `rules_observation.missing_observations` 消失；此前不沿用旧值。
 
 ### 3.4 多匹配与多 rank（P0-4）
 
-- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；单行多匹配且无 unit 时保留列/匹配位置扩展（`col:N`）；单匹配且无 unit 时归入 `by_unit.default`，不按行前缀列位置碎片化。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。多来源时逐来源 `metrics_by_source` 完整保留；顶层聚合指标的 `by_unit` 会跨来源合并 count/min/max/last 并保留 unit 内 `by_source`，不同来源不相互抵消。
+- 每条规则在单行内 `finditer` 检查所有有效匹配，不只看第一个/最后一个。可用命名组 `rank/proc/processor/pe/source_unit/stream` 或行前缀 `rankN`/`procN`/`peN`/`[N]` 提取 unit；单行多匹配且无 unit 时保留列/匹配位置扩展（`col:N`）；单匹配且无 unit 时归入 `by_unit.default`，不按行前缀列位置碎片化。指标统计与异常按 unit 分开保存（`by_unit`），极值/计数/恢复状态各自独立。多来源时逐来源 `metrics_by_source` 完整保留；顶层聚合指标的 `by_unit` 会跨来源合并 count/min/max/last 并保留 unit 内 `by_source`，聚合的 ratios/trend/recent/non_monotonic/unchanged_samples 与 `source="multi"` 由合并结果重新计算，不同来源不相互抵消。
 - 同一行不同 unit 的异常不会相互抵消或覆盖恢复；异常记录保留 `source`、`source_unit`、`column`、`match_index`、`generation`、`rule_generation`、`rule_version`、`evidence_path`、行号/字节偏移/数值/单位。恢复仅匹配同 source、同文件代际、同规则代际、同 unit。
 
 ### 3.5 来源/代际隔离（P1-3）
