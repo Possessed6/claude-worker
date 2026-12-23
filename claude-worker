@@ -6215,7 +6215,7 @@ def _monitor_consume_buffer(cfg, state, source, fs, compiled_rules, end_patterns
     n = len(buf)
     processed = 0
     while pos < n:
-        nl = buf.find(b"\\n", pos)
+        nl = buf.find(b"\n", pos)
         if nl == -1:
             break
         raw_b = buf[pos:nl]
