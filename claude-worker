@@ -4680,13 +4680,38 @@ def _monitor_parse_rules_data(data, rp):
             "version": version, "description": data.get("description")}
 
 
+def _monitor_rule_definition_hash(name, pattern, value_group, unit, mn, mx, severity):
+    def _norm(x):
+        if isinstance(x, bool) or x is None:
+            return x
+        if isinstance(x, (int, float)):
+            return float(x)
+        return x
+    payload = {"name": name, "pattern": pattern,
+               "value_group": value_group if value_group is not None else "value",
+               "unit": unit, "min": _norm(mn), "max": _norm(mx),
+               "severity": severity if severity is not None else "abnormal"}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _monitor_rule_definition_map(parsed):
     out = {}
     for m in (parsed or {}).get("metrics") or []:
-        payload = {k: m.get(k) for k in (
-            "name", "pattern", "value_group", "unit", "min", "max", "severity")}
-        out[m["name"]] = hashlib.sha256(json.dumps(
-            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+        out[m["name"]] = _monitor_rule_definition_hash(
+            m.get("name"), m.get("pattern"), m.get("value_group"), m.get("unit"),
+            m.get("min"), m.get("max"), m.get("severity"))
+    return out
+
+
+def _monitor_rule_defs_from_requirements(reqs):
+    out = {}
+    for r in reqs or []:
+        if not isinstance(r, dict) or not isinstance(r.get("name"), str):
+            continue
+        out[r["name"]] = _monitor_rule_definition_hash(
+            r.get("name"), r.get("pattern"), r.get("value_group", "value"),
+            r.get("unit"), r.get("min"), r.get("max"), r.get("severity"))
     return out
 
 
@@ -4922,6 +4947,9 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
             prev_def = prev_sha
             prev_def_legacy_sha = True
         old_rule_defs = dict(prev.get("rule_definitions") or {})
+        if not old_rule_defs:
+            old_rule_defs = _monitor_rule_defs_from_requirements(
+                prev.get("requirements") or [])
     else:
         lk_prev = prev.get("last_known") or {}
         if lk_prev.get("definition_sha256"):
@@ -4930,6 +4958,9 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
             prev_def = lk_prev.get("sha256")
             prev_def_legacy_sha = True
         old_rule_defs = dict(lk_prev.get("rule_definitions") or {})
+        if not old_rule_defs:
+            old_rule_defs = _monitor_rule_defs_from_requirements(
+                lk_prev.get("requirements") or prev.get("requirements") or [])
     if status == "ok" and prev_def is not None:
         if prev_def_legacy_sha:
             definition_changed = (sha != prev_def)
@@ -4958,7 +4989,8 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         requirements = []
         for m in parsed.get("metrics") or []:
             requirements.append({
-                "name": m["name"], "pattern": m["pattern"], "unit": m.get("unit"),
+                "name": m["name"], "pattern": m["pattern"],
+                "value_group": m.get("value_group", "value"), "unit": m.get("unit"),
                 "min": m.get("min"), "max": m.get("max"),
                 "severity": m.get("severity"), "description": m.get("description")})
         version_id = (str(version) if version is not None
@@ -5442,6 +5474,7 @@ def _monitor_metric_stat_update(m, raw_token, at, unit, extra=None):
         m["last_raw"] = str(raw_token)
         m["last"] = None
         m["last_is_finite"] = False
+        m["last_observation_valid"] = False
         m["recent"].append({"value": None, "raw": str(raw_token), **at})
         m["recent"] = m["recent"][-8:]
         return {"finite": False, "value": None, "raw": str(raw_token)}
@@ -5449,11 +5482,13 @@ def _monitor_metric_stat_update(m, raw_token, at, unit, extra=None):
         m["invalid_count"] += 1
         m["last_at"] = at
         m["last_raw"] = str(raw_token)
+        m["last_observation_valid"] = False
         return {"finite": False, "value": None, "raw": str(raw_token),
                 "invalid": True}
     fv = float(value)
     m["finite_count"] += 1
     m["last_is_finite"] = True
+    m["last_observation_valid"] = True
     if m["first"] is None:
         m["first"] = fv
         m["first_at"] = at
@@ -5675,8 +5710,13 @@ def _monitor_rebuild_metrics_view(state):
                                          for i in range(1, len(nonzero)))
             else:
                 c["non_monotonic"] = False
-            c["unchanged_samples"] = sum(
-                1 for i in range(1, len(vals)) if vals[i] == vals[i - 1])
+            tail_unchanged = 0
+            for i in range(len(vals) - 1, 0, -1):
+                if vals[i] == vals[i - 1]:
+                    tail_unchanged += 1
+                else:
+                    break
+            c["unchanged_samples"] = tail_unchanged
         for a in agg.values():
             finalize_agg(a)
             for ua in (a.get("by_unit") or {}).values():
@@ -7044,6 +7084,18 @@ def _monitor_unresolved_tail_gap(gap):
     return False
 
 
+def _monitor_metric_stat_valid_observation(stat):
+    if not isinstance(stat, dict):
+        return False
+    if "last_observation_valid" in stat:
+        return bool(stat.get("last_observation_valid"))
+    v = stat.get("last")
+    return (stat.get("last_is_finite") is True
+            and isinstance(v, (int, float)) and math.isfinite(float(v))
+            and int(stat.get("invalid_count", 0)) == 0
+            and int(stat.get("nonfinite_count", 0)) == 0)
+
+
 def _monitor_anomaly_superseded_excluded(a, state):
     """A rule_superseded anomaly stops driving current severity/active only when
     the current rules still define that rule AND the anomaly's source has a
@@ -7068,7 +7120,26 @@ def _monitor_anomaly_superseded_excluded(a, state):
     by_src = (state.get("metrics_by_source") or {}).get(src) or {}
     m = (by_src.get("metrics") or {}).get(rname)
     rules_gen = int(state.get("rules_generation", 0))
-    return isinstance(m, dict) and m.get("last_rule_generation") == rules_gen
+    if not (isinstance(m, dict) and m.get("last_rule_generation") == rules_gen):
+        return False
+    if not _monitor_metric_stat_valid_observation(m):
+        return False
+    v = m.get("last")
+    if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        return False
+    # latest valid observation must also be compliant with the current rule bounds
+    bounds = None
+    for req in info.get("requirements") or []:
+        if isinstance(req, dict) and req.get("name") == rname:
+            bounds = req
+            break
+    if bounds is not None:
+        mn, mx = bounds.get("min"), bounds.get("max")
+        if mn is not None and float(v) < float(mn):
+            return False
+        if mx is not None and float(v) > float(mx):
+            return False
+    return True
 
 
 def _monitor_update_derived(state, alive=True, now=None):
@@ -7154,7 +7225,11 @@ def _monitor_update_derived(state, alive=True, now=None):
             continue
         for rn in rule_names:
             stat = cur_metrics.get(rn)
-            if stat is None or stat.get("last_rule_generation") != rules_gen:
+            stat_invalid = (stat is not None and isinstance(stat, dict)
+                            and stat.get("last_rule_generation") == rules_gen
+                            and not _monitor_metric_stat_valid_observation(stat))
+            if (stat is None or stat.get("last_rule_generation") != rules_gen
+                    or stat_invalid):
                 stale_list = ((state.get("stale_rule_metrics") or {})
                               .get(p, {}).get(rn))
                 stale_stat = None
@@ -7162,7 +7237,11 @@ def _monitor_update_derived(state, alive=True, now=None):
                     stale_stat = stale_list[-1]
                 elif isinstance(stale_list, dict):
                     stale_stat = {"stats": stale_list}
-                reason = "stale_rule_generation" if stale_stat is not None else "not_observed_in_current_generation"
+                if stat_invalid:
+                    reason = "current_generation_observation_invalid"
+                else:
+                    reason = ("stale_rule_generation" if stale_stat is not None
+                              else "not_observed_in_current_generation")
                 missing_rule_observations.append({
                     "source": p, "generation": fs.get("generation"),
                     "rule": rn, "reason": reason})

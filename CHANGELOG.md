@@ -68,15 +68,17 @@
   old violations), so identical-content restore, version/phase-only edits and removed
   metrics never silently clear old violations; superseded anomalies leave active/current
   severity/stop conditions only after the current rule still defines that rule and the
-  anomaly's source has a fresh observation for the current rules generation (multi-step rule
-  edit chains without re-observation cannot normalize, and a recovered old violation does
-  not pin severity forever after a real rule-definition fix);
+  anomaly's source has a fresh valid compliant observation (parseable finite value within
+  current bounds) for the current rules generation (invalid/non-finite fresh rows do not
+  release old violations; multi-step rule edit chains without re-observation cannot
+  normalize, and a recovered old violation does not pin severity forever after a real
+  rule-definition fix);
   multi-source anomalies take per-source time/iteration/phase, top-level multi-source time
   fields are null, aggregate `by_unit` merges across sources with unit-level `by_source`;
   built-in Time NaN recovers on later finite Time (historical critical severity retained);
   first rule load emits no false `rules_changed`; single-match `by_unit` uses `default`;
   nested non-top-level duplicate identity-like keys in meta no longer reject or misreport
-  top-level lines. Added 7 regression tests (115 total) and updated docs accordingly.
+  top-level lines. Added 7 regression tests (116 total) and updated docs accordingly.
 - Tests: added regression coverage for all 10 findings and general research CLI contracts
   (offline fake CLI only; no real model requests). Updated legacy equal-length ambiguity
   assertion to stricter `uncertain` semantics with distinct-cwd positive control.

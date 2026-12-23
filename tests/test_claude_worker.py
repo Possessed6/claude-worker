@@ -4529,26 +4529,6 @@ class TestMonitor(Base):
         self.assertFalse(any(g["kind"] == "process_exit" for g in st2d["gaps"]))
         self.assertEqual(st2d["lines_read_total"], 3)
 
-        # PID exits while a small-chunk backlog containing FATAL remains
-        log3 = self.case / "pid_backlog.log"
-        lines = ["Time = %.1f\n" % (i / 10.0) for i in range(1, 13)]
-        lines.append("FOAM FATAL ERROR: backlog tail after pid exit\n")
-        log3.write_text("".join(lines), encoding="utf-8")
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.20)"])
-        mid3 = "m-p01-pid"
-        self.start_mon(mid3, log3, "--pid", str(p.pid), "--max-read-bytes", "16",
-                       interval="0.05", report_interval="20")
-        p.wait()
-        self.wait_for(lambda: self.state_of(mid3)["status"] in ("failed", "finished"),
-                      timeout=8)
-        st3 = self.state_of(mid3)
-        self.assertEqual(st3["status"], "failed")
-        self.assertEqual(st3["final_reason"], "abnormal_exit")
-        self.assertEqual(st3["lines_read_total"], len(lines))
-        self.assertIn("fatal_error", [a["kind"] for a in st3["anomalies"]])
-        self.assertEqual(st3["severity"], "critical")
-        self.assertFalse(st3["files"][str(log3.resolve())]["partial_b64"])
-
         # deterministic mid-run PID exit with unread FATAL backlog
         log3b = self.case / "pid_midrun_backlog.log"
         log3b.write_text("Time = 1.0\n"
@@ -5409,6 +5389,19 @@ class TestMonitor(Base):
             self.assertFalse(ack["ok"])
             self.assertEqual(ack["error_code"], "INVALID_ARGS")
             self.assertNotIn("request_id", ack)
+        # non-dict JSON requests and symlink inbox entries are rejected/quarantined
+        victim = self.outside / "inbox_victim.txt"
+        victim.write_text("unchanged", encoding="utf-8")
+        (inbox / "nul.json").write_text("null", encoding="utf-8")
+        (inbox / "arr.json").write_text("[]", encoding="utf-8")
+        (inbox / "link.json").symlink_to(victim)
+        self.wait_for(lambda: (inbox / "nul.json.done").exists()
+                      and (inbox / "arr.json.done").exists()
+                      and (inbox / "link.json.symlink.ignored").exists(), timeout=6)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "unchanged")
+        self.assertEqual(len(list((root / "acks").glob("invalid-*.json"))),
+                         len(bad_ids) + 2)
+        self.assertEqual(list((root / "replies").glob("*")), [])
         # boundary-safe 64 char id via direct request is accepted
         safe64 = "a" * 64
         (inbox / "valid64.json").write_text(json.dumps({
@@ -5463,10 +5456,9 @@ class TestMonitor(Base):
 
     def test_rule_superseded_semantics_same_definition_restore_and_removed_metric(self):
         def make_rules(path, version, mx):
-            path.write_text(json.dumps({"version": version, "metrics": [{
+            self.atomic_write(path, json.dumps({"version": version, "metrics": [{
                 "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
-                "unit": "1", "min": -1.0, "max": mx, "severity": "abnormal"}]}),
-                encoding="utf-8")
+                "unit": "1", "min": -1.0, "max": mx, "severity": "abnormal"}]}))
         # rule revision with fresh compliant observation -> superseded historical,
         # current severity returns normal and active excludes superseded
         rules = self.case / "f5_rules.json"
@@ -5521,8 +5513,7 @@ class TestMonitor(Base):
         self.start_mon(mid2, log2, "--rules", str(rules2), interval="0.06",
                        report_interval="20")
         self.wait_for(lambda: self.state_of(mid2)["severity"] == "abnormal")
-        rules2.write_text(json.dumps({"version": "empty", "metrics": []}),
-                          encoding="utf-8")
+        self.atomic_write(rules2, json.dumps({"version": "empty", "metrics": []}))
         self.wait_for(lambda: self.state_of(mid2)["rules"].get("version") == "empty",
                       timeout=6)
         st3 = self.state_of(mid2)
@@ -5549,7 +5540,7 @@ class TestMonitor(Base):
         self.wait_for(lambda: self.state_of(mid3)["rules"].get("status") == "missing",
                       timeout=6)
         self.assertEqual(self.state_of(mid3)["severity"], "abnormal")
-        rules3.write_bytes(original)
+        self.atomic_write(rules3, data=original)
         self.wait_for(lambda: self.state_of(mid3)["rules"].get("status") == "ok"
                       and any(g["kind"] == "rules_restored"
                               for g in self.state_of(mid3)["gaps"]), timeout=6)
@@ -5616,7 +5607,11 @@ class TestMonitor(Base):
                       and any(a.get("rule_superseded")
                               for a in self.state_of(mid5)["anomalies"]), timeout=6)
         # no fresh observation yet: old severe anomaly still effective/not normal
-        self.assertNotEqual(self.state_of(mid5)["severity"], "normal")
+        st5a = self.state_of(mid5)
+        self.assertEqual(st5a["severity"], "abnormal")
+        r, sj5a = self.mon("status", mid5, "--json")
+        self.assertEqual(sj5a["anomalies_active"], 1)
+        self.assertEqual(sj5a["anomalies_superseded"], 0)
         self.atomic_write(rules5, json.dumps({"version": "r3", "metrics": []}))
         self.wait_for(lambda: self.state_of(mid5)["rules"].get("version") == "r3",
                       timeout=6)
@@ -5629,6 +5624,47 @@ class TestMonitor(Base):
         self.assertEqual(rep5["severity"], "abnormal")
         self.assertEqual(rep5["summary"]["anomalies_active"], 1)
         self.mon("stop", mid5, "--wait", "5", "--json")
+
+        # fresh observation that is unparseable or non-finite must NOT release
+        # the old severe rule_violation from active/severity
+        rules7 = self.case / "f5_invalid_fresh.json"
+        make_rules(rules7, "r1", 0.01)
+        log7 = self.case / "f5_invalid_fresh.log"
+        log7.write_text("Time = 1.0\n"
+                        "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+                        "energy = 0.8\n", encoding="utf-8")
+        mid7 = "m-f5-invalid-fresh"
+        self.start_mon(mid7, log7, "--rules", str(rules7), interval="0.06",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid7)["severity"] == "abnormal")
+        self.atomic_write(rules7, json.dumps({"version": "r2", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -1.0, "max": 1.0, "severity": "abnormal"}]}))
+        self.wait_for(lambda: any(a.get("rule_superseded")
+                                  for a in self.state_of(mid7)["anomalies"]), timeout=6)
+        self.append_bytes(log7, "energy = not-a-number\n")
+        self.wait_for(lambda: any(a["kind"] == "invalid_metric_value"
+                                  for a in self.state_of(mid7)["anomalies"]))
+        st7 = self.state_of(mid7)
+        self.assertEqual(st7["severity"], "abnormal")
+        self.assertFalse(st7["rules_observation"]["complete"])
+        self.assertTrue(any(m["rule"] == "energy"
+                            and m["reason"] == "current_generation_observation_invalid"
+                            for m in st7["rules_observation"]["missing_observations"]))
+        r, sj7 = self.mon("status", mid7, "--json")
+        self.assertEqual(sj7["severity"], "abnormal")
+        self.assertEqual(sj7["anomalies_superseded"], 0)
+        self.assertGreaterEqual(sj7["active_anomaly_counts"].get("abnormal", 0), 1)
+        self.append_bytes(log7, "energy = nan\n")
+        self.wait_for(lambda: any(a["kind"] == "non_finite" and a.get("metric") == "energy"
+                                  for a in self.state_of(mid7)["anomalies"]), timeout=6)
+        st7b = self.state_of(mid7)
+        self.assertEqual(st7b["severity"], "critical")
+        self.assertFalse(st7b["rules_observation"]["complete"])
+        r, sj7b = self.mon("status", mid7, "--json")
+        self.assertEqual(sj7b["anomalies_superseded"], 0)
+        self.assertGreaterEqual(sj7b["active_anomaly_counts"].get("abnormal", 0), 1)
+        self.mon("stop", mid7, "--wait", "5", "--json")
 
         # multi-rule partial change: unchanged rule old violation not superseded
         rules6 = self.case / "f5_multi.json"
@@ -5666,6 +5702,54 @@ class TestMonitor(Base):
         r, sj6 = self.mon("status", mid6, "--json")
         self.assertEqual(sj6["anomalies_active"], 1)
         self.mon("stop", mid6, "--wait", "5", "--json")
+
+    def test_legacy_state_missing_definition_fingerprint_version_only_upgrade(self):
+        rules = self.case / "legacy_rules.json"
+        rules.write_text(json.dumps({"version": "r1", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -1.0, "max": 0.01, "severity": "abnormal"}]}),
+            encoding="utf-8")
+        log = self.case / "legacy.log"
+        log.write_text("Time = 1.0\n"
+                       "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+                       "energy = 0.8\n", encoding="utf-8")
+        mid = "m-legacy-state"
+        self.start_mon(mid, log, "--rules", str(rules), interval="0.06",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid)["severity"] == "abnormal")
+        st_path = self.state / "monitors" / mid / "state.json"
+        st = json.loads(st_path.read_text(encoding="utf-8"))
+        os.kill(int(st["daemon_pid"]), signal.SIGKILL)
+        time.sleep(0.12)
+        for container in (st.get("rules") or {}, (st.get("rules") or {}).get("last_known") or {}):
+            if isinstance(container, dict):
+                container.pop("definition_sha256", None)
+                container.pop("rule_definitions", None)
+        st["daemon_pid"] = None
+        self.atomic_write(st_path, json.dumps(st))
+        # version-only rule change before the first refresh after recovery
+        self.atomic_write(rules, json.dumps({"version": "r2", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -1.0, "max": 0.01, "severity": "abnormal"}]}))
+        r, rec = self.mon("recover", mid, "--json")
+        self.assertEqual(r.returncode, 0, rec)
+        self.wait_for(lambda: self.state_of(mid)["checks"] >= 1
+                      and self.state_of(mid)["rules"].get("version") == "r2", timeout=8)
+        st2 = self.state_of(mid)
+        old = [a for a in st2["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertFalse(old.get("rule_superseded"))
+        self.assertEqual(st2["severity"], "abnormal")
+        self.append_bytes(log, "energy = 0.001\n")
+        self.wait_for(lambda: not self.state_of(mid)["rules_observation"]["missing_observations"],
+                      timeout=6)
+        st3 = self.state_of(mid)
+        old3 = [a for a in st3["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertFalse(old3.get("rule_superseded"))
+        self.assertEqual(st3["severity"], "abnormal")
+        r, sj = self.mon("status", mid, "--json")
+        self.assertEqual(sj["anomalies_active"], 1)
+        self.assertEqual(sj["anomalies_superseded"], 0)
+        self.mon("stop", mid, "--wait", "5", "--json")
 
     def test_multi_source_anomaly_context_aggregate_by_unit_and_top_time(self):
         src_b_content = "FOAM FATAL ERROR: boom in source b\n"
@@ -5750,12 +5834,25 @@ class TestMonitor(Base):
         # aggregated derived metadata is recomputed, not copied from first source
         self.assertEqual(agg["source"], "multi")
         self.assertAlmostEqual(agg["last_to_first_ratio"], 4.0, places=6)
+        self.assertEqual(agg["trend"], "increasing")
+        self.assertFalse(agg["non_monotonic"])
+        self.assertEqual(agg["unchanged_samples"], 0)
         self.assertEqual(bu["rank0"]["source"], "multi")
-        self.assertEqual(len(agg["recent"]), 4)
-        self.assertIn(0.004, [r.get("value") for r in agg["recent"]])
+        self.assertEqual([r.get("value") for r in agg["recent"]],
+                         [0.001, 0.002, 0.003, 0.004])
+        self.assertEqual(bu["rank0"]["trend"], "increasing")
+        self.assertEqual([r.get("value") for r in bu["rank1"]["recent"]],
+                         [0.002, 0.004])
         r, rep = self.mon("report", mid2, "--full", "--json")
         self.assertEqual(rep["metrics"]["energy"]["by_unit"]["rank0"]["count"], 2)
         self.assertEqual(rep["metrics"]["energy"]["by_unit"]["rank1"]["max"], 0.004)
+        # equal trailing samples: unchanged_samples counts tail-consecutive equals
+        self.append_bytes(lb2, "rank0 energy = 0.004 rank1 energy = 0.004\n")
+        self.wait_for(lambda: self.state_of(mid2)["metrics"]["energy"].get("count") == 6,
+                      timeout=6)
+        agg2 = self.state_of(mid2)["metrics"]["energy"]
+        self.assertEqual(agg2["unchanged_samples"], 2)
+        self.assertFalse(agg2["non_monotonic"])
         self.mon("stop", mid2, "--wait", "5", "--json")
 
     def test_single_match_by_unit_default_and_time_nan_recovery(self):
