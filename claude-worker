@@ -1662,6 +1662,8 @@ def _meta_diagnostic(sid, detail):
     p = session_meta_path(sid)
     line = detail.get("line") if detail else None
     msg = detail.get("problem") if detail else "invalid session metadata"
+    if line is None and "line" not in str(msg).lower():
+        msg = str(msg) + " (line unknown)"
     out = {
         "file": _sanitize_text(str(p)),
         "line": line,
@@ -4080,7 +4082,8 @@ MONITOR_MINMAX_RE = re.compile(
 MONITOR_MIN_RE = re.compile(r"(?<!min/)min\((?P<field>[^)]+)\)\s*=\s*(?P<val>\S+)")
 MONITOR_MAX_RE = re.compile(r"(?<!min/)max\((?P<field>[^)]+)\)\s*=\s*(?P<val>\S+)")
 MONITOR_ITER_RE = re.compile(
-    r"^\s*(?:Outer\s+|Coupling\s+)?(?:Iteration|iteration)\s*(?:=|:)?\s*(\d+)\s*$")
+    r"^\s*(?:outer\s+|coupling\s+)?(?:iteration|round)\s*(?:=|:)?\s*(\d+)\s*$", re.I)
+MONITOR_UNPHYSICAL_RE = re.compile(r"(?i)\bunphysical\b|non-physical")
 
 
 def _monitor_err(code, message, exit_code=2):
@@ -4717,6 +4720,10 @@ def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset
     if m["max"] is None or fv > m["max"]:
         m["max"] = fv
         m["max_at"] = at
+    if m["first"] is not None and m["first"] != 0:
+        m["last_to_first_ratio"] = round(fv / m["first"], 6)
+    if m["last"] is not None and m["last"] != 0 and m["max"] is not None:
+        m["max_to_last_ratio"] = round(m["max"] / m["last"], 6)
     if m["finite_count"] >= 2:
         if fv > m["first"]:
             m["trend"] = "increasing"
@@ -5101,19 +5108,26 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         matched_metric = True
 
     # Phases (configured, plus a few generic OpenFOAM markers).
+    def set_phase(new_phase):
+        if state.get("phase") != new_phase:
+            state.setdefault("phase_history", []).append({
+                "phase": new_phase, "source": source, "line": line_no,
+                "offset": byte_offset, "generation": gen, "at": _monitor_iso(now)})
+        state["phase"] = new_phase
+
     for ph in (compiled_rules or {}).get("phases") or []:
         if ph["regex"].search(text):
-            state["phase"] = ph["name"]
+            set_phase(ph["name"])
             out["recognized"] = True
     if "Starting time loop" in text:
-        state["phase"] = "time_loop"
+        set_phase("time_loop")
         out["recognized"] = True
     for pat in end_patterns or []:
         if pat.search(text):
             state["end_seen"] = True
             state["end_source"] = source
             state["end_line"] = line_no
-            state["phase"] = "end"
+            set_phase("end")
             out["recognized"] = True
 
     # Hard anomaly text patterns. These are intrinsic log markers, not
@@ -5161,12 +5175,17 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
         rec_anomaly("negative_value", "abnormal",
                     "negative/unphysical value marker in log", key_extra="negative")
         out["recognized"] = True
+    unphysical = bool(MONITOR_UNPHYSICAL_RE.search(text))
+    if unphysical:
+        rec_anomaly("unphysical_value", "abnormal",
+                    "unphysical/non-physical marker in log", key_extra="unphysical")
+        out["recognized"] = True
     bounding = bool(MONITOR_BOUND_RE.search(text))
     if bounding:
         rec_anomaly("bounding_clipping", "note",
                     "bounding/clipping warning in log", key_extra="bounding")
         out["recognized"] = True
-    if MONITOR_WARN_RE.search(text) and not fatal and not bounding and not negative:
+    if MONITOR_WARN_RE.search(text) and not fatal and not bounding and not negative and not unphysical:
         rec_anomaly("warning", "note", "warning line in log", key_extra="warning")
         out["recognized"] = True
 
@@ -5488,7 +5507,8 @@ def _monitor_metrics_view(state, full=False):
             keys = ["name", "count", "finite_count", "nonfinite_count", "invalid_count",
                     "unit", "unit_stated", "first", "last", "min", "max", "min_at",
                     "max_at", "first_at", "last_at", "trend", "non_monotonic",
-                    "unchanged_samples", "last_raw", "last_is_finite"]
+                    "unchanged_samples", "last_raw", "last_is_finite",
+                    "last_to_first_ratio", "max_to_last_ratio"]
             out[name] = {k: m.get(k) for k in keys if k in m}
             out[name]["recent_values"] = [r.get("value") for r in (m.get("recent") or [])]
     return out
@@ -5705,6 +5725,7 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "recoveries": state.get("recoveries") or [],
         "pauses": state.get("pauses") or [],
         "run_segments": (state.get("run_segments") or []),
+        "phase_history": (state.get("phase_history") or []),
         "monitor_restarts": state.get("recovered_count", 0),
         "coverage_note": ("incremental byte-offset reading; read ranges show covered byte "
                           "intervals; gaps record pauses/rotation/truncation/time rollback/missing periods"),
@@ -5741,6 +5762,32 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
     ]
     report_seq = int(report_seq if report_seq is not None
                      else int(state.get("report_seq", 0)) + 1)
+    stop_conditions = {
+        "duration_s": spec.get("duration_s"),
+        "max_checks": spec.get("max_checks"),
+        "pid": spec.get("pid"),
+        "end_patterns": spec.get("end_patterns"),
+        "stop_on_fatal": spec.get("stop_on_fatal"),
+        "stop_on_status": spec.get("stop_on_status"),
+        "max_model_requests": spec.get("max_model_requests"),
+        "budget_usd": spec.get("budget_usd"),
+        "manual_stop": True,
+    }
+    monitor_stats = {
+        "checks": state.get("checks"),
+        "bytes_read_total": state.get("bytes_read_total"),
+        "lines_read_total": state.get("lines_read_total"),
+        "recognized_lines_total": state.get("recognized_lines_total"),
+        "unparsed_lines_total": state.get("unparsed_lines_total"),
+        "elapsed_s": elapsed,
+        "active_elapsed_s": active_elapsed,
+        "model_requests": state.get("model_requests", 0),
+        "model_time_total_s": round(float(state.get("model_time_total_s") or 0.0), 3),
+        "model_cost_usd_total": round(float(state.get("model_cost_usd_total") or 0.0), 6),
+        "model_usage_totals": state.get("model_usage_totals"),
+        "read_scope_note": ("only configured log paths are read; per-source read_ranges "
+                            "record covered byte intervals incrementally"),
+    }
     report = {
         "schema": 1,
         "monitor_id": state.get("id"),
@@ -5780,6 +5827,11 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "limitations": limitations,
         "intervention_performed": False,
         "source_paths": files_stats,
+        "stop_conditions": stop_conditions,
+        "monitor_stats": monitor_stats,
+        "severity_note": ("severity is derived from observed log anomalies and data coverage; "
+                          "normal means no detectable anomaly in observed logs, not proof of "
+                          "physical correctness"),
     }
     if full:
         report["anomalies_full"] = [dict(a) for a in anomalies]
@@ -6128,6 +6180,12 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
                 pid=pid)
             all_gap_events.append(gap)
 
+    # Persist gap and anomaly evidence into append-only events.jsonl so
+    # important evidence is not lost even if in-memory lists are bounded.
+    for g in all_gap_events:
+        _monitor_append_jsonl(_monitor_events_path(root), {
+            "ts": _monitor_iso(), "monitor_id": state.get("id"),
+            "event": "gap_recorded", "gap": g})
     # Deduplicate anomaly event outputs by anomaly id while preserving event flags.
     new_ids, escalated_ids, recovered_ids = [], [], []
     for ev in all_anom_events:
@@ -6136,10 +6194,20 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
             new_ids.append(aid)
         if ev.get("escalated") and aid and aid not in escalated_ids:
             escalated_ids.append(aid)
+        if (ev.get("new") or ev.get("escalated")) and isinstance(ev.get("record"), dict):
+            _monitor_append_jsonl(_monitor_events_path(root), {
+                "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                "event": "anomaly_recorded", "new": bool(ev.get("new")),
+                "escalated": bool(ev.get("escalated")),
+                "anomaly": _monitor_anomaly_summary(ev["record"])})
     for a in all_rec_events:
         aid = a.get("id")
         if aid and aid not in recovered_ids:
             recovered_ids.append(aid)
+        if aid:
+            _monitor_append_jsonl(_monitor_events_path(root), {
+                "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                "event": "anomaly_recovered", "anomaly": _monitor_anomaly_summary(a)})
     focus_ids = []
     for aid in new_ids + escalated_ids + recovered_ids:
         if aid and aid not in focus_ids:
@@ -6148,7 +6216,14 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
     # Optional scheduled model analysis is executed by daemon loop before a
     # scheduled report; here we finalize derived status and decide alerts.
     _monitor_update_derived(state, alive=True, now=now)
-    changed = bool(focus_ids)
+    significant_gap_kinds = {
+        "log_missing", "log_disappeared", "log_rotated", "log_truncated",
+        "time_rollback", "log_not_regular", "log_stat_error", "log_read_error",
+        "process_exit", "monitor_interrupted", "partial_line_too_long",
+    }
+    significant_gap = any((g or {}).get("kind") in significant_gap_kinds
+                          for g in all_gap_events)
+    changed = bool(focus_ids) or significant_gap
     status_changed = (state.get("severity") != prev_sev or
                       state.get("data_status") != prev_data or
                       state.get("simulation_status") != prev_sim)
@@ -6158,8 +6233,9 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
                              focus_ids=focus_ids, full=True)
         state["next_report_at"] = now + float(state["spec"].get("report_interval_s") or 900.0)
     elif changed or status_changed:
-        kind = ("recovery" if (not new_ids and not escalated_ids and recovered_ids)
-                else "anomaly")
+        kind = ("recovery" if (not new_ids and not escalated_ids and recovered_ids
+                               and not significant_gap)
+                else ("anomaly" if (new_ids or escalated_ids) else "status"))
         _monitor_emit_report(cfg, root, state, kind=kind,
                              focus_ids=focus_ids, full=True)
     elif now >= float(state.get("next_report_at") or 0):
@@ -6194,11 +6270,11 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
         if terminal is None:
             max_checks = spec.get("max_checks")
             if max_checks is not None and int(state.get("checks", 0)) >= int(max_checks):
-                terminal = ("max_checks", "finished")
+                terminal = ("max_checks", "stopped")
         if terminal is None:
             dur = spec.get("duration_s")
             if dur is not None and _monitor_active_elapsed(state, now) >= float(dur):
-                terminal = ("duration", "finished")
+                terminal = ("duration", "stopped")
     return {"terminal": terminal, "focus_ids": focus_ids,
             "new_ids": new_ids, "escalated_ids": escalated_ids,
             "recovered_ids": recovered_ids, "gaps": len(all_gap_events)}
@@ -6404,7 +6480,8 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
         ack = {"ok": True, "request_id": reqid, "type": typ, "at": _monitor_iso()}
         try:
             if typ == "ask":
-                question = str(req.get("question") or "")
+                question = truncate_text(
+                    redact_text(str(req.get("question") or "")), 4000)
                 model_result = None
                 if req.get("analyze") and (state.get("spec") or {}).get("model_analysis"):
                     model_result = _monitor_model_analysis(
@@ -6431,6 +6508,7 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                     state["paused"] = True
                     state["paused_at"] = _monitor_now()
                     state["status"] = "paused"
+                    state["effective_status"] = "paused"
                     state["pause_count"] = int(state.get("pause_count", 0)) + 1
                     state.setdefault("pauses", []).append({
                         "paused_at": _monitor_iso(state["paused_at"]),
@@ -6457,6 +6535,7 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                     state["paused"] = False
                     state["paused_at"] = None
                     state["status"] = "running"
+                    state["effective_status"] = "running"
                     state["next_check_at"] = now2
                     _monitor_append_gap(state, "monitor", "resumed",
                                         f"monitor resumed after {dur:.3f}s pause")
@@ -7119,20 +7198,37 @@ def cmd_monitor_report(args, cfg):
     full = bool(getattr(args, "full", False)) or getattr(args, "detail", "brief") == "full"
     if since is not None or wait_s > 0:
         cur = int(since if since is not None else state.get("outbox_seq") or 0)
-        entries = [e for e in _monitor_read_jsonl(_monitor_outbox_path(root))
+        outp = _monitor_outbox_path(root)
+        entries = [e for e in _monitor_read_jsonl(outp)
                    if int(e.get("seq") or 0) > cur]
         timed_out = False
         if not entries and wait_s > 0:
             deadline = time.time() + wait_s
+            last_sig = None
+            try:
+                stt = os.stat(str(outp))
+                last_sig = (stt.st_size, stt.st_mtime_ns)
+            except OSError:
+                pass
             while time.time() < deadline:
-                entries = [e for e in _monitor_read_jsonl(_monitor_outbox_path(root))
-                           if int(e.get("seq") or 0) > cur]
-                if entries:
-                    break
+                try:
+                    stt = os.stat(str(outp))
+                    sig = (stt.st_size, stt.st_mtime_ns)
+                except OSError:
+                    sig = None
+                if sig != last_sig:
+                    last_sig = sig
+                    entries = [e for e in _monitor_read_jsonl(outp)
+                               if int(e.get("seq") or 0) > cur]
+                    if entries:
+                        break
                 time.sleep(0.04)
             if not entries:
-                timed_out = True
-        all_entries = _monitor_read_jsonl(_monitor_outbox_path(root))
+                # final re-read in case append happened between checks
+                entries = [e for e in _monitor_read_jsonl(outp)
+                           if int(e.get("seq") or 0) > cur]
+            timed_out = not bool(entries)
+        all_entries = _monitor_read_jsonl(outp)
         latest_seq = max([int(e.get("seq") or 0) for e in all_entries] or [0])
         obj = {"ok": True, "monitor_id": mid, "since_seq": cur,
                "latest_seq": latest_seq, "entries": entries,
