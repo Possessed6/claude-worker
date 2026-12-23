@@ -3024,13 +3024,13 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
             return
         fname = str(file_path) if file_path is not None else (
             str(ev_path) if ev_path is not None else "")
+        loc = f"{fname} line {lineno}" if lineno is not None else f"{fname} (line unknown)"
         diagnostics.append({
             "file": _sanitize_text(fname),
             "line": lineno,
             "kind": kind,
             "error": error_name,
-            "message": _sanitize_text(f"{fname} line {lineno}: {message}" if lineno is not None
-                                      else f"{fname}: {message}"),
+            "message": _sanitize_text(f"{loc}: {message}"),
         })
 
     if ev_path is not None and ev_path.is_file() and not ev_path.is_symlink():
@@ -3039,10 +3039,12 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
             cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
             if cid:
                 seen_call_ids.add(cid)
-            ev_sid, sid_problem = _extract_event_session_identity(msg, sid)
+            ev_sid, sid_problem, sid_field, _sid_kind = _extract_identity_fields(
+                msg, current_sid=sid, subject="事件")
             if msg.get("type") == "system" and msg.get("subtype") == "init":
                 if sid_problem:
-                    add_diag("session_mismatch", "SessionMismatch", lineno, sid_problem)
+                    add_diag("session_mismatch", "SessionMismatch", lineno,
+                             sid_problem + (f" (field={sid_field})" if sid_field else ""))
                 current = {
                     "init": msg, "line": lineno, "results": [],
                     "call_id": cid, "session_id": ev_sid,
@@ -3052,7 +3054,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                 segments.append(current)
             elif msg.get("type") == "result":
                 if sid_problem:
-                    add_diag("session_mismatch", "SessionMismatch", lineno, sid_problem)
+                    add_diag("session_mismatch", "SessionMismatch", lineno,
+                             sid_problem + (f" (field={sid_field})" if sid_field else ""))
                 init_cid = current["call_id"] if current is not None else None
                 init_line = current["line"] if current is not None else None
                 init_sid = current["session_id"] if current is not None else None
@@ -3113,7 +3116,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                                                else "explicit null result") +
                         "; treated as invalid result (no content echoed)")
 
-    # Mark ambiguous init segments (multiple results with an explicit init call_id).
+    # Mark ambiguous init segments (multiple results in a segment that carries
+    # an explicit init call_id, with at least one result lacking its own id).
     for seg in segments:
         if seg["call_id"] and len(seg["results"]) > 1 and any(not e["call_id"] for e in seg["results"]):
             seg["ambiguous"] = True
@@ -3124,6 +3128,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     dup_cid_indices = {}
     calls_ids = []
     call_identity = {}
+    call_sids = {}
     for i, rec in enumerate(calls):
         cid = rec.get("call_id")
         calls_ids.append(cid)
@@ -3132,13 +3137,16 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                 dup_cid_indices.setdefault(cid, [call_map[cid]]).append(i)
             else:
                 call_map[cid] = i
-        csid = rec.get("session_id")
-        if not isinstance(csid, str) or not csid:
+        csid, cproblem, cfield, _ckind = _extract_call_session_identity(rec, sid)
+        if cproblem:
+            problem = cproblem + (f" (field={cfield})" if cfield else "")
+        elif not isinstance(csid, str) or not csid:
             problem = "调用记录缺少有效 session_id"
         elif csid != sid:
             problem = "调用记录 session_id 与当前会话不一致"
         else:
             problem = None
+            call_sids[i] = csid
         if problem:
             call_identity[i] = problem
             cline = call_lines[i] if call_lines and i < len(call_lines) else None
@@ -3148,10 +3156,10 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     meta_call_ids = None
     meta_problem = None
     if isinstance(meta, dict):
-        if "session_id" in meta:
-            msid = meta.get("session_id")
-            if not isinstance(msid, str) or not msid or msid != sid:
-                meta_problem = "session meta 的 session_id 与当前会话不一致"
+        msid, msid_problem, _mf, _mk = _extract_identity_fields(
+            meta, current_sid=sid, subject="session meta")
+        if msid_problem:
+            meta_problem = "session meta 的 session_id 与当前会话不一致：" + msid_problem
         mc = meta.get("call_ids")
         if isinstance(mc, list) and all(isinstance(x, str) and x for x in mc):
             meta_call_ids = mc
@@ -3174,6 +3182,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     assignments = [None] * len(calls)
     forced_uncertain = {}
     unassigned = []
+    unassigned_indices = set()
     invalid_by_call_id = {}
     meta_invalid_reason = meta_invalid or None
     for ir in invalid_results:
@@ -3181,12 +3190,55 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
         if isinstance(cid, str) and cid:
             invalid_by_call_id.setdefault(cid, ir["reason"])
 
+    def origin_of(entry):
+        if entry.get("call_id"):
+            return "explicit_call_id"
+        if entry.get("init_call_id"):
+            return "init_call_id_inherited"
+        return "unverified"
+
     def add_unassigned(entry, reason):
+        idx = entry["index"]
+        if idx in unassigned_indices:
+            return
+        unassigned_indices.add(idx)
         unassigned.append((entry, reason))
+
+    def force(idx, reason):
+        if idx is None:
+            return
+        cur = forced_uncertain.get(idx)
+        if cur is None:
+            forced_uncertain[idx] = reason
+        elif reason and reason not in cur:
+            forced_uncertain[idx] = cur + "; " + reason
+
+    def call_loc(i):
+        ln = call_lines[i] if call_lines and i < len(call_lines) else None
+        return f"calls.jsonl line {ln}" if ln is not None else "calls.jsonl line unknown"
+
+    def describe_candidate(e):
+        origin = origin_of(e)
+        bits = [f"result line {e['line']} ({origin}"]
+        if e.get("init_line") is not None:
+            bits.append(f", init line {e['init_line']}")
+        bits.append(")")
+        return "".join(bits)
+
+    def add_conflict_diag(kind, cid, entries, i, reason):
+        desc = "; ".join(describe_candidate(e) for e in entries)
+        msg = (f"call_id={cid} conflict: {reason}; evidence: {desc}; "
+               f"call record: {call_loc(i)}")
+        for e in entries:
+            add_diag(kind, "ResultConflict", e["line"], msg)
+        if i is not None:
+            cline = call_lines[i] if call_lines and i < len(call_lines) else None
+            add_diag(kind, "ResultConflict", cline, msg,
+                     file_path=STATE_DIR / "calls.jsonl")
 
     if meta_invalid_reason:
         for i in range(len(calls)):
-            forced_uncertain[i] = "关联不确定：session metadata 身份无效"
+            force(i, "关联不确定：session metadata 身份无效")
         for e in results:
             add_unassigned(e, "无法可靠关联：session metadata 身份无效")
 
@@ -3221,210 +3273,241 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                 "session_problem": entry.get("init_session_problem"),
                 "cwd": entry.get("init_cwd")}
 
-    marked_groups = {}
-    for e in results:
-        if e["call_id"]:
-            marked_groups.setdefault(e["call_id"], []).append(e)
-    if meta_invalid_reason:
-        marked_groups = {}
-    for cid, entries in marked_groups.items():
-        if cid in dup_cid_indices:
-            for idx in dup_cid_indices[cid]:
-                forced_uncertain[idx] = f"调用索引中存在重复 call_id={cid}，无法确认归属"
-            for e in entries:
-                add_unassigned(e, f"调用索引中存在重复 call_id={cid}，无法确认归属")
-            continue
-        idx = call_map.get(cid)
-        if idx is None:
-            for e in entries:
-                prob = entry_identity_problem(e, None)
-                if e.get("init_call_id") and e.get("init_call_id") in dup_cid_indices:
-                    prob = f"init 段的 call_id={e['init_call_id']} 在调用索引中重复"
-                add_unassigned(e, prob or f"calls 索引中未找到 call_id={cid} 的调用记录")
-            continue
-        good = []
-        for e in entries:
-            prob = entry_identity_problem(e, calls[idx])
-            if prob is None and call_identity.get(idx):
-                prob = call_identity[idx]
-            if prob is None:
-                ok, msg = _validate_legacy_pair(calls[idx], e, init_context(e), sid,
-                                                require_full=False)
-                if not ok:
-                    prob = msg
-                    add_diag("legacy_validation_failed", "EvidenceMismatch",
-                             e["line"], msg)
-            if prob:
-                add_unassigned(e, prob)
-                forced_uncertain[idx] = "关联不确定：" + prob
-                if e.get("call_id_conflict"):
-                    i2 = call_map.get(e.get("init_call_id"))
-                    if i2 is not None and i2 != idx and i2 not in forced_uncertain:
-                        forced_uncertain[i2] = "关联不确定：result call_id 与 init call_id 矛盾"
+    if not meta_invalid_reason:
+        explicit_groups = {}
+        inherited_groups = {}
+        conflict_entries = []
+        for e in results:
+            if e.get("call_id_conflict"):
+                conflict_entries.append(e)
                 continue
-            good.append(e)
-        if len(good) == 1 and assignments[idx] is None:
-            assignments[idx] = good[0]
-        elif len(good) > 1:
-            forced_uncertain[idx] = f"call_id={cid} 对应多个 result 事件，无法确认归属"
-            for e in good:
-                add_unassigned(e, forced_uncertain[idx])
+            if e.get("call_id"):
+                explicit_groups.setdefault(e["call_id"], []).append(e)
+            elif e.get("init_call_id"):
+                inherited_groups.setdefault(e["init_call_id"], []).append(e)
 
-    # Unmarked results inside an init segment carrying an explicit call_id inherit
-    # that identity (never positional order).
-    inherited_seen = set()
-    for seg in segments:
-        if meta_invalid_reason:
-            break
-        init_cid = seg["call_id"]
-        if not init_cid:
-            continue
-        unmarked = [e for e in seg["results"] if not e["call_id"]]
-        if not unmarked:
-            continue
-        idx = call_map.get(init_cid)
-        reason = None
-        if init_cid in dup_cid_indices:
-            reason = f"init call_id={init_cid} 在调用索引中重复，无法确认归属"
-            for j in dup_cid_indices[init_cid]:
-                forced_uncertain[j] = "关联不确定：" + reason
-        elif idx is None:
-            reason = f"calls 索引中未找到 init call_id={init_cid} 的调用记录"
-        elif call_identity.get(idx):
-            reason = call_identity[idx]
-            forced_uncertain[idx] = "关联不确定：" + reason
-        elif seg.get("ambiguous") or len(seg["results"]) > 1 or len(unmarked) > 1:
-            reason = "同一 init 事件段内存在多个 result 事件，无法确认归属"
-            if idx is not None:
-                forced_uncertain[idx] = "关联不确定：" + reason
-        if reason is not None:
-            for e in unmarked:
-                add_unassigned(e, reason)
-            inherited_seen.update(e["index"] for e in unmarked)
-            continue
-        e = unmarked[0]
-        prob = entry_identity_problem(e, calls[idx])
-        if prob:
-            add_unassigned(e, prob)
-            forced_uncertain[idx] = "关联不确定：" + prob
-            inherited_seen.add(e["index"])
-            continue
-        if assignments[idx] is not None:
-            add_unassigned(e, "该调用已由其他证据匹配到结果，存在冲突")
-            forced_uncertain[idx] = "关联不确定：同一调用存在冲突的结果证据"
-            inherited_seen.add(e["index"])
-            continue
-        ok, msg = _validate_legacy_pair(calls[idx], e, seg, sid, require_full=False,
-                                        check_length=True)
-        if ok:
-            assignments[idx] = e
-        else:
-            add_unassigned(e, f"历史结果校验失败：{msg}")
-            forced_uncertain[idx] = "关联不确定：历史结果校验失败：" + msg
-            add_diag("legacy_validation_failed", "EvidenceMismatch", e["line"], msg)
-        inherited_seen.add(e["index"])
-
-    unmarked_after = ([] if meta_invalid_reason else
-                      [e for e in results
-                       if not e["call_id"] and e["index"] not in inherited_seen])
-    unseg_entries = [e for e in unmarked_after if e["segment_index"] is None]
-    positional = [e for e in unmarked_after if e["segment_index"] is not None]
-    legacy_failure_reason = None
-    if unseg_entries:
-        reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前"
-        legacy_failure_reason = reason
-        for e in unseg_entries:
+        # A conflicting result is evidence for neither call; poison both ids
+        # and retain the result as unassigned with full line diagnostics.
+        for e in conflict_entries:
+            reason = "result call_id 与 init call_id 矛盾"
             add_unassigned(e, reason)
+            cids = [e.get("call_id"), e.get("init_call_id")]
+            i_explicit = call_map.get(e.get("call_id"))
+            i_init = call_map.get(e.get("init_call_id"))
+            for cidv in (e.get("call_id"), e.get("init_call_id")):
+                if isinstance(cidv, str) and cidv:
+                    for j in dup_cid_indices.get(cidv, []):
+                        force(j, f"关联不确定：call_id={cidv} 在调用索引中重复")
+            for idx in (i_explicit, i_init):
+                if idx is not None:
+                    force(idx, "关联不确定：result call_id 与 init call_id 矛盾")
+            entries = [e]
+            desc = describe_candidate(e)
+            msg = (f"result call_id={e.get('call_id')} contradicts init "
+                   f"call_id={e.get('init_call_id')}: {desc}; call record: "
+                   f"{call_loc(i_explicit) if i_explicit is not None else 'unknown'}"
+                   f" / {call_loc(i_init) if i_init is not None else 'unknown'}")
+            add_diag("result_conflict", "ResultConflict", e["line"], msg)
+            if e.get("init_line") is not None:
+                add_diag("result_conflict", "ResultConflict", e["init_line"], msg)
 
-    if positional:
-        mixed_problem = None
-        for i, seg in enumerate(segments):
-            if seg.get("session_problem"):
-                # identity failure is handled per pair below; keep mapping checks separate
-                pass
-            if seg["call_id"]:
-                if (seg["call_id"] in dup_cid_indices
-                        or call_map.get(seg["call_id"]) != i):
-                    mixed_problem = "init call_id 与 calls 索引顺序不一致"
-                    add_diag("call_id_mismatch", "CallIdMismatch", seg["line"],
-                             mixed_problem)
-                    break
-            for e in seg["results"]:
-                if e["call_id"]:
-                    if (e["call_id"] in dup_cid_indices
-                            or call_map.get(e["call_id"]) != i):
-                        mixed_problem = "result call_id 与 calls 索引顺序不一致"
-                        add_diag("call_id_mismatch", "CallIdMismatch", e["line"],
-                                 mixed_problem)
-                        break
-            if mixed_problem:
-                break
-        can_positional = (
-            bool(segments)
-            and len(segments) == len(calls)
-            and not unseg_entries
-            and index_integrity_ok
-            and mixed_problem is None
-        )
-        if can_positional:
+        # Unified candidate groups: explicit result call_id and inherited init
+        # call_id results for the same call are collected completely before any
+        # assignment; no event-order preference is allowed.
+        all_cids = sorted(set(explicit_groups) | set(inherited_groups))
+        for cid in all_cids:
+            entries = sorted(explicit_groups.get(cid, []) + inherited_groups.get(cid, []),
+                             key=lambda x: x["index"])
+            if cid in dup_cid_indices:
+                reason = f"调用索引中存在重复 call_id={cid}，无法确认归属"
+                for j in dup_cid_indices[cid]:
+                    force(j, "关联不确定：" + reason)
+                for e in entries:
+                    add_unassigned(e, reason)
+                add_conflict_diag("result_conflict", cid, entries,
+                                  dup_cid_indices[cid][0], reason)
+                continue
+            idx = call_map.get(cid)
+            if idx is None:
+                for e in entries:
+                    prob = entry_identity_problem(e, None)
+                    reason = prob or f"calls 索引中未找到 call_id={cid} 的调用记录"
+                    add_unassigned(e, reason)
+                continue
+            evals = []
+            for e in entries:
+                prob = entry_identity_problem(e, calls[idx])
+                if prob is None and call_identity.get(idx):
+                    prob = call_identity[idx]
+                if prob is None:
+                    inherited = not e.get("call_id")
+                    ok, msg = _validate_legacy_pair(
+                        calls[idx], e, init_context(e) if not inherited else
+                        (segments[e["segment_index"]] if e.get("segment_index") is not None else None),
+                        sid, require_full=False, check_length=inherited)
+                    if not ok:
+                        prob = msg
+                        add_diag("legacy_validation_failed", "EvidenceMismatch",
+                                 e["line"], msg)
+                evals.append((e, prob))
+            if len(entries) == 1 and evals[0][1] is None:
+                e = entries[0]
+                e["association_source"] = origin_of(e)
+                assignments[idx] = e
+                continue
+            if len(entries) > 1:
+                reason = f"call_id={cid} 存在多个结果证据，无法唯一确定归属"
+                force(idx, "关联不确定：" + reason)
+                for e, prob in evals:
+                    add_unassigned(e, reason + (f"；该证据问题：{prob}" if prob else ""))
+                add_conflict_diag("result_conflict", cid, entries, idx, reason)
+            else:
+                e, prob = evals[0]
+                if prob is None:
+                    prob = "未知证据问题"
+                reason = "关联不确定：" + prob
+                force(idx, reason)
+                add_unassigned(e, prob)
+                if e.get("segment_ambiguous") or "同一 init" in prob:
+                    add_conflict_diag("result_conflict", cid, entries, idx, prob)
+                else:
+                    msgc = (f"call_id={cid} evidence rejected: {prob}; "
+                            f"evidence: {describe_candidate(e)}; call record: {call_loc(idx)}")
+                    add_diag("legacy_validation_failed", "EvidenceMismatch",
+                             e["line"], msgc)
+
+        # Legacy results without any call_id/init call_id: only positional
+        # evidence with meta index integrity and init boundaries can be used.
+        unmarked_after = [e for e in results
+                          if not e.get("call_id") and not e.get("init_call_id")]
+        unseg_entries = [e for e in unmarked_after if e["segment_index"] is None]
+        positional = [e for e in unmarked_after if e["segment_index"] is not None]
+        legacy_failure_reason = None
+        if unseg_entries:
+            reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前"
+            legacy_failure_reason = reason
+            for e in unseg_entries:
+                add_unassigned(e, reason)
+
+        if positional:
+            mixed_problem = None
             for i, seg in enumerate(segments):
                 if seg["call_id"]:
-                    continue
-                seg_unmarked = [e for e in seg["results"] if not e["call_id"]]
-                if not seg_unmarked:
-                    continue
-                if len(seg["results"]) > 1 or len(seg_unmarked) > 1:
-                    reason = "同一 init 事件段内存在多个 result 事件，无法确认归属"
-                    forced_uncertain[i] = "关联不确定：" + reason
-                    for e in seg_unmarked:
+                    if (seg["call_id"] in dup_cid_indices
+                            or call_map.get(seg["call_id"]) != i):
+                        mixed_problem = "init call_id 与 calls 索引顺序不一致"
+                        add_diag("call_id_mismatch", "CallIdMismatch", seg["line"],
+                                 mixed_problem)
+                        break
+                for e in seg["results"]:
+                    if e["call_id"]:
+                        if (e["call_id"] in dup_cid_indices
+                                or call_map.get(e["call_id"]) != i):
+                            mixed_problem = "result call_id 与 calls 索引顺序不一致"
+                            add_diag("call_id_mismatch", "CallIdMismatch", e["line"],
+                                     mixed_problem)
+                            break
+                if mixed_problem:
+                    break
+            can_positional = (
+                bool(segments)
+                and len(segments) == len(calls)
+                and not unseg_entries
+                and index_integrity_ok
+                and mixed_problem is None
+            )
+            if can_positional:
+                for i, seg in enumerate(segments):
+                    if seg["call_id"]:
+                        continue
+                    seg_unmarked = [e for e in seg["results"] if not e["call_id"]]
+                    if not seg_unmarked:
+                        continue
+                    if len(seg["results"]) > 1 or len(seg_unmarked) > 1:
+                        reason = "同一 init 事件段内存在多个 result 事件，无法确认归属"
+                        force(i, "关联不确定：" + reason)
+                        for e in seg_unmarked:
+                            add_unassigned(e, reason)
+                        continue
+                    e = seg_unmarked[0]
+                    if assignments[i] is not None or i in forced_uncertain:
+                        reason = "同一调用存在冲突的结果证据，无法唯一确定归属"
+                        force(i, "关联不确定：" + reason)
                         add_unassigned(e, reason)
-                    continue
-                e = seg_unmarked[0]
-                if assignments[i] is not None:
-                    add_unassigned(e, "该调用已由其他证据匹配到结果，存在冲突")
-                    forced_uncertain[i] = "关联不确定：同一调用存在冲突的结果证据"
-                    continue
-                ok, msg = _validate_legacy_pair(calls[i], e, seg, sid,
-                                                require_full=True)
-                if ok:
-                    assignments[i] = e
-                else:
-                    add_unassigned(e, f"历史结果校验失败：{msg}")
-                    forced_uncertain[i] = "关联不确定：历史结果校验失败：" + msg
-                    add_diag("legacy_validation_failed", "EvidenceMismatch",
-                             e["line"], msg)
-        else:
-            if len(calls) == 0:
-                reason = "无法确认结果所属调用：calls 索引中没有对应调用记录"
-            elif mixed_problem:
-                reason = "无法可靠关联历史结果：" + mixed_problem
-            elif not index_integrity_ok and meta_problem and segments and len(segments) == len(calls):
-                reason = "无法可靠关联历史结果：" + meta_problem
-            elif segments and len(segments) != len(calls):
-                reason = (f"无法可靠关联历史结果：事件 init 段数 {len(segments)} "
-                          f"与调用记录数 {len(calls)} 不一致")
-            elif not index_integrity_ok and meta_problem:
-                reason = "无法可靠关联历史结果：" + meta_problem
+                        prior = assignments[i]
+                        if prior is not None:
+                            add_unassigned(prior, reason)
+                            add_conflict_diag("result_conflict",
+                                              str(calls[i].get("call_id") or ""),
+                                              [prior, e], i, reason)
+                        continue
+                    ok, msg = _validate_legacy_pair(calls[i], e, seg, sid,
+                                                    require_full=True)
+                    if ok:
+                        e["association_source"] = "legacy_inferred"
+                        assignments[i] = e
+                    else:
+                        add_unassigned(e, f"历史结果校验失败：{msg}")
+                        force(i, "关联不确定：历史结果校验失败：" + msg)
+                        add_diag("legacy_validation_failed", "EvidenceMismatch",
+                                 e["line"], msg)
             else:
-                reason = "无法可靠关联历史结果：事件缺少 call_id 且没有可用的调用边界"
-            legacy_failure_reason = reason
-            for e in positional:
-                add_unassigned(e, reason)
+                if len(calls) == 0:
+                    reason = "无法确认结果所属调用：calls 索引中没有对应调用记录"
+                elif mixed_problem:
+                    reason = "无法可靠关联历史结果：" + mixed_problem
+                elif not index_integrity_ok and meta_problem and segments and len(segments) == len(calls):
+                    reason = "无法可靠关联历史结果：" + meta_problem
+                elif segments and len(segments) != len(calls):
+                    reason = (f"无法可靠关联历史结果：事件 init 段数 {len(segments)} "
+                              f"与调用记录数 {len(calls)} 不一致")
+                elif not index_integrity_ok and meta_problem:
+                    reason = "无法可靠关联历史结果：" + meta_problem
+                else:
+                    reason = "无法可靠关联历史结果：事件缺少 call_id 且没有可用的调用边界"
+                legacy_failure_reason = reason
+                for e in positional:
+                    add_unassigned(e, reason)
+
+        # Unresolved segment entries that are neither positional nor assigned
+        # (e.g. results inside an init-call-id segment already unassigned above)
+        # are covered by the final completeness sweep below.
+
+    # Forced uncertainty always wins over any tentative assignment. Move the
+    # tentative result back to unassigned so no entry is silently dropped or
+    # presented as matched.
+    for i in range(len(calls)):
+        if i in forced_uncertain and assignments[i] is not None:
+            e = assignments[i]
+            add_unassigned(e, forced_uncertain[i])
+            assignments[i] = None
+
+    # Every valid result must be accounted for exactly once: matched to one
+    # call or listed in unassigned_results with a reason.
+    matched_indices = {e["index"] for e in assignments if e is not None}
+    for e in results:
+        if e["index"] not in matched_indices and e["index"] not in unassigned_indices:
+            add_unassigned(e, "无法确认归属：没有唯一可信的调用标识或校验证据")
 
     unassigned.sort(key=lambda pair: pair[0]["index"])
     unassigned_out = []
     for e, reason in unassigned:
+        src = origin_of(e)
         unassigned_out.append({
             "index": e["index"],
             "call_id": e.get("call_id") or e.get("init_call_id"),
             "result": e["text"],
             "is_error": e["is_error"],
             "reason": reason,
+            "association_source": src,
+            "verified": False,
+            "evidence_line": e.get("line"),
+            "init_line": e.get("init_line"),
         })
 
     call_results = []
     for i, rec in enumerate(calls):
-        entry = assignments[i]
+        entry = assignments[i] if i not in forced_uncertain else None
         if entry is not None:
             call_results.append({
                 "call_id": rec.get("call_id"),
@@ -3434,6 +3517,11 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                 "result_kind": entry.get("result_kind"),
                 "message": None,
                 "result_index": entry["index"],
+                "association_source": entry.get("association_source",
+                                                 origin_of(entry)),
+                "verified": True,
+                "evidence_line": entry.get("line"),
+                "init_line": entry.get("init_line"),
             })
             continue
         msg = forced_uncertain.get(i)
@@ -3482,6 +3570,10 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
             "result_kind": None,
             "message": msg,
             "result_index": None,
+            "association_source": "unverified",
+            "verified": False,
+            "evidence_line": None,
+            "init_line": None,
         })
     return {
         "results": [e["text"] for e in results],
@@ -3489,6 +3581,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
         "unassigned_results": unassigned_out,
         "invalid_results": invalid_results,
     }
+
 
 def all_known_sessions(diagnostics=None):
     sids = set()
@@ -3509,7 +3602,7 @@ def all_known_sessions(diagnostics=None):
             if p.is_file() and not p.is_symlink():
                 sids.add(p.stem)
     for r in read_call_records(diagnostics):
-        for k in ("session_id", "resume_of"):
+        for k in ("session_id", "sessionId", "resume_of"):
             v = r.get(k)
             if isinstance(v, str) and v and SID_ARG_RE.fullmatch(v) and ".." not in v:
                 sids.add(v)
@@ -3531,20 +3624,25 @@ def find_session(session_arg, allow_prefix=True, diagnostics=None):
     raise WorkerError("SESSION_NOT_FOUND", f"session not found: {sid!r}")
 
 
+def _call_mentions_session(rec, sid):
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("resume_of") == sid:
+        return True
+    for key in SESSION_ID_KEYS:
+        if rec.get(key) == sid:
+            return True
+    return False
+
+
 def cmd_show(args, cfg):
     diagnostics = []
     sid = find_session(args.session_id, allow_prefix=True, diagnostics=diagnostics)
-    meta, meta_problem, _meta_exists = inspect_session_meta(sid)
+    meta, meta_problem, _meta_exists, meta_detail = inspect_session_meta_detail(sid)
     if meta_problem:
-        diagnostics.append({
-            "file": _sanitize_text(str(session_meta_path(sid))),
-            "line": 1,
-            "kind": "session_meta_invalid",
-            "error": "SessionMetaInvalid",
-            "message": _sanitize_text(meta_problem),
-        })
+        diagnostics.append(_meta_diagnostic(sid, meta_detail))
     call_entries = [(lineno, rec) for lineno, rec in read_call_records_with_lines(diagnostics)
-                    if rec.get("session_id") == sid or rec.get("resume_of") == sid]
+                    if _call_mentions_session(rec, sid)]
     calls = [rec for _lineno, rec in call_entries]
     call_lines = [lineno for lineno, _rec in call_entries]
     ev_path = STATE_DIR / "events" / f"{sid}.jsonl"
