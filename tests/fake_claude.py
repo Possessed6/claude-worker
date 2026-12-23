@@ -9,7 +9,7 @@ import uuid
 REQUIRED = [
     "--print", "--output-format", "--resume", "--tools", "--permission-prompts",
     "--strict-mcp-config", "--permission-mode", "--effort", "--no-session-persistence",
-    "--settings", "--include-partial-messages",
+    "--settings", "--include-partial-messages", "--add-dir",
 ]
 
 
@@ -31,6 +31,7 @@ def main():
     resume = None
     tools = []
     settings = None
+    add_dirs = []
     i = 0
     value_flags = {"--resume", "--tools", "--settings", "--output-format", "--permission-prompts",
                    "--permission-mode", "--model", "--effort", "--max-budget-usd", "--input-format",
@@ -39,6 +40,12 @@ def main():
         a = argv[i]
         if a in ("-p", "--print"):
             i += 1
+            continue
+        if a == "--add-dir":
+            i += 1
+            while i < len(argv) and not argv[i].startswith("-"):
+                add_dirs.append(argv[i])
+                i += 1
             continue
         if a in value_flags:
             val = argv[i + 1] if i + 1 < len(argv) else ""
@@ -63,6 +70,7 @@ def main():
             f.write(json.dumps({
                 "pid": os.getpid(), "argv": argv, "cwd": os.getcwd(),
                 "resume": resume, "tools": tools, "settings": settings,
+                "add_dirs": add_dirs,
                 "has_claudecode_env": "CLAUDECODE" in os.environ,
                 "has_auth_env": "ANTHROPIC_AUTH_TOKEN" in os.environ,
                 "depth": os.environ.get("CLAUDE_WORKER_DEPTH"),
@@ -87,6 +95,30 @@ def main():
               "total_cost_usd": 0.001, "num_turns": 1, "duration_ms": 5})
         return exit_code
 
+    if "MODE_SILENT:" in prompt:
+        sec = float(prompt.split("MODE_SILENT:", 1)[1].split()[0])
+        time.sleep(sec)
+        return result("OK")
+    if "MODE_SLOW_TOOL:" in prompt:
+        sec = float(prompt.split("MODE_SLOW_TOOL:", 1)[1].split()[0])
+        emit({"type": "assistant", "session_id": sid,
+              "message": {"content": [
+                  {"type": "tool_use", "id": "t1", "name": "Read",
+                   "input": {"file_path": os.path.join(os.getcwd(), "x")}}]}})
+        time.sleep(sec)
+        emit({"type": "user", "session_id": sid,
+              "message": {"content": [
+                  {"type": "tool_result", "tool_use_id": "t1",
+                   "content": [{"type": "text", "text": "ok"}], "is_error": False}]}})
+        return result("OK")
+    if "MODE_TOOL_HANG:" in prompt:
+        sec = float(prompt.split("MODE_TOOL_HANG:", 1)[1].split()[0])
+        emit({"type": "assistant", "session_id": sid,
+              "message": {"content": [
+                  {"type": "tool_use", "id": "t1", "name": "Read",
+                   "input": {"file_path": os.path.join(os.getcwd(), "x")}}]}})
+        time.sleep(sec)
+        return result("OK")
     if "MODE_NO_RESULT" in prompt:
         emit({"type": "assistant", "session_id": sid,
               "message": {"content": [{"type": "text", "text": "partial"}]}})

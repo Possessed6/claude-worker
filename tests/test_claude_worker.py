@@ -279,6 +279,24 @@ class TestUnitFunctions(Base):
     def mod_defaults(self):
         return dict(load_module(self.home).DEFAULT_CONFIG)
 
+    def test_guard_add_dir_normal_allowed_sensitive_denied(self):
+        dl = self.dirB / "normal.txt"
+        dl.write_text("ok")
+        deny = self.dirB / ".env"
+        deny.write_text("X=1")
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n')
+
+        def guard(payload):
+            return subprocess.run([sys.executable, str(WRAPPER), "__guard"],
+                                  input=json.dumps(payload), capture_output=True, text=True,
+                                  env=self.env, cwd=str(self.dirA))
+        r = guard({"tool_name": "Read", "tool_input": {"file_path": str(dl)}, "cwd": str(self.dirA)})
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), "")
+        r = guard({"tool_name": "Read", "tool_input": {"file_path": str(deny)}, "cwd": str(self.dirA)})
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("deny", r.stdout)
+
     def test_guard_missing_path_and_cwd_denies(self):
         self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n')
         def guard(payload):
@@ -464,6 +482,7 @@ class TestCallIntegration(Base):
         self.assertIsNone(d["resume_of"])
         self.assertEqual(d["cwd"], str(self.dirA))
         self.assertEqual(d["original_cwd"], str(self.dirA))
+        self.assertEqual(d["add_dirs"], [])
         self.assertEqual(d["model"], "fake-model")
         self.assertRegex(d["session_id"], r"^[0-9a-f-]{36}$")
         self.assertRegex(d["call_id"], r"^[0-9a-f]{16}$")
@@ -493,6 +512,7 @@ class TestCallIntegration(Base):
         fe = self.fake_entries()[-1]
         self.assertEqual(fe["cwd"], str(self.dirA))
         self.assertEqual(fe["tools"], ["Read", "Grep", "Glob"])
+        self.assertEqual(fe["add_dirs"], [])
         self.assertIn("--settings", fe["argv"])
         st = json.loads(fe["settings"])
         self.assertTrue(st["permissions"]["deny"])
@@ -605,6 +625,119 @@ class TestCallIntegration(Base):
         self.assertEqual(d["cwd"], str(self.dirB))
         self.assertEqual(d["original_cwd"], str(self.dirB))
 
+    def test_add_dir_validation_forwarding_and_records(self):
+        dirc = self.root / "c"
+        dirc.mkdir()
+        fpath = self.dirA / "afile"
+        fpath.write_text("x")
+        for args, code in (
+            (["run", "--cwd", str(self.dirA), "--add-dir", str(self.root / "missing"), "ECHO:x"], "INVALID_CWD"),
+            (["run", "--cwd", str(self.dirA), "--add-dir", str(fpath), "ECHO:x"], "INVALID_CWD"),
+            (["run", "--cwd", str(self.dirA), "--add-dir", str(self.outside), "ECHO:x"], "CWD_NOT_ALLOWED"),
+        ):
+            r = self.run_cw(args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            d = self.parse(r)
+            self.assertEqual(d["error_code"], code)
+            self.assertEqual(self.fake_entries(), [])
+        real_b = os.path.realpath(str(self.dirB))
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB),
+                         "--add-dir", str(self.dirB), "--add-dir", str(self.dirA), "ECHO:add"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.parse(r)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["add_dirs"], [real_b])
+        fe = self.fake_entries()[-1]
+        self.assertEqual(fe["add_dirs"], [real_b])
+        idx = fe["argv"].index("--add-dir")
+        self.assertEqual(fe["argv"][idx + 1:], [real_b])
+        recs = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual(recs[-1]["add_dirs"], [real_b])
+        meta = json.loads((self.state / "sessions" / f"{d['session_id']}.json").read_text())
+        self.assertEqual(meta["add_dirs"], [real_b])
+
+    def test_add_dir_resume_restore_override_and_reject(self):
+        dirc = self.root / "c"
+        dirc.mkdir()
+        real_b = os.path.realpath(str(self.dirB))
+        real_c = os.path.realpath(str(dirc))
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB), "ECHO:one"]))
+        sid = d1["session_id"]
+        self.assertEqual(d1["add_dirs"], [real_b])
+        # resume without --add-dir restores from session metadata
+        d2 = self.parse(self.run_cw(["resume", sid, "ECHO:two"]))
+        self.assertTrue(d2["ok"], d2)
+        self.assertEqual(d2["add_dirs"], [real_b])
+        self.assertEqual(self.fake_entries()[-1]["add_dirs"], [real_b])
+        meta_path = self.state / "sessions" / f"{sid}.json"
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_b])
+        # explicit --add-dir overrides and updates metadata
+        d3 = self.parse(self.run_cw(["resume", sid, "--add-dir", str(dirc), "ECHO:three"]))
+        self.assertTrue(d3["ok"], d3)
+        self.assertEqual(d3["add_dirs"], [real_c])
+        self.assertEqual(self.fake_entries()[-1]["add_dirs"], [real_c])
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_c])
+        # restored out-of-roots directory is rejected without launching CLI
+        meta = json.loads(meta_path.read_text())
+        meta["add_dirs"] = [str(self.outside)]
+        meta_path.write_text(json.dumps(meta))
+        before = len(self.fake_entries())
+        r = self.run_cw(["resume", sid, "ECHO:four"])
+        self.assertEqual(r.returncode, 2)
+        d = self.parse(r)
+        self.assertEqual(d["error_code"], "CWD_NOT_ALLOWED")
+        self.assertEqual(len(self.fake_entries()), before)
+        # restored missing directory is rejected
+        meta["add_dirs"] = [str(self.root / "gone")]
+        meta_path.write_text(json.dumps(meta))
+        r = self.run_cw(["resume", sid, "ECHO:five"])
+        self.assertEqual(self.parse(r)["error_code"], "INVALID_CWD")
+        self.assertEqual(len(self.fake_entries()), before)
+
+    def test_slow_tool_not_stalled(self):
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "--stall-timeout", "0.5",
+                         "--timeout", "10", "MODE_SLOW_TOOL:1.2"])
+        d = self.parse(r)
+        self.assertEqual(r.returncode, 0, d)
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["result"], "OK")
+        self.assertIsNone(d["error_code"])
+        self.assertGreaterEqual(d["duration_s"], 1.0)
+
+    def test_tool_hang_ends_with_total_timeout(self):
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "--stall-timeout", "0.5",
+                         "--timeout", "1.0", "MODE_TOOL_HANG:30"])
+        d = self.parse(r)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(d["error_code"], "TOTAL_TIMEOUT")
+        self.assertEqual(d["timeout"], "total")
+        self.assert_pid_dead(self.fake_entries()[0]["pid"])
+
+    def test_sigkill_parent_kills_child(self):
+        p = self.popen_cw(["run", "--cwd", str(self.dirA), "MODE_SILENT:20"])
+        deadline = time.time() + 4
+        while time.time() < deadline and not self.fake_entries():
+            time.sleep(0.05)
+        self.assertTrue(self.fake_entries(), "fake never started")
+        fake_pid = self.fake_entries()[0]["pid"]
+        time.sleep(0.2)  # let fake reach silent sleep
+        t0 = time.time()
+        p.kill()
+        p.wait(timeout=5)
+        for f in (p.stdout, p.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if not self._pid_alive(fake_pid):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"fake child pid {fake_pid} still alive after wrapper SIGKILL")
+        self.assertLess(time.time() - t0, 2.5)
+
     def test_session_id_mismatch(self):
         d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:one"]))
         sid = d1["session_id"]
@@ -668,14 +801,30 @@ class TestCallIntegration(Base):
         self.assertEqual(r.returncode, 0, d)
         self.assertTrue(d["ok"])
 
+    def _pid_alive(self, pid):
+        try:
+            with open(f"/proc/{pid}/stat", "r") as fh:
+                data = fh.read()
+            state = data.rsplit(")", 1)[1].split()[0]
+            if state == "Z":
+                return False
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     def assert_pid_dead(self, pid):
         deadline = time.time() + 3
         while time.time() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            except PermissionError:
+            if not self._pid_alive(pid):
                 return
             time.sleep(0.05)
         self.fail(f"fake child pid {pid} still alive (zombie/orphan)")
