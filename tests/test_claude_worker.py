@@ -4366,6 +4366,34 @@ class TestMonitor(Base):
         self.assertIn("content_after_end", gapk2)
         self.assertEqual(st2["lines_read_total"], 3)
 
+        # End marker itself at EOF without a newline is recognized via bounded tail flush
+        log2b = self.case / "end_no_newline.log"
+        log2b.write_bytes(b"Time = 1.0\nEnd")
+        mid2b = "m-p01-end-tail"
+        self.start_mon(mid2b, log2b, interval="0.05", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid2b)["status"] in ("failed", "finished"),
+                      timeout=6)
+        st2b = self.state_of(mid2b)
+        self.assertEqual(st2b["status"], "finished")
+        self.assertEqual(st2b["final_reason"], "normal_end")
+        self.assertEqual(st2b["lines_read_total"], 2)
+        self.assertIn("unterminated_tail_processed",
+                      [g["kind"] for g in st2b["gaps"]])
+
+        # End after a post-End FATAL must not turn the final state back to normal
+        log2c = self.case / "fatal_then_end.log"
+        log2c.write_bytes(b"Time = 1.0\nEnd\nFOAM FATAL ERROR: after end\nEnd\n")
+        mid2c = "m-p01-fatal-end"
+        self.start_mon(mid2c, log2c, interval="0.05", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid2c)["status"] in ("failed", "finished"),
+                      timeout=6)
+        st2c = self.state_of(mid2c)
+        self.assertEqual(st2c["status"], "failed")
+        self.assertEqual(st2c["final_reason"], "fatal_after_end")
+        self.assertEqual(st2c["severity"], "critical")
+        r, rep = self.mon("report", mid2c, "--full", "--json")
+        self.assertNotEqual(rep["severity"], "normal")
+
         # PID exits while a small-chunk backlog containing FATAL remains
         log3 = self.case / "pid_backlog.log"
         lines = ["Time = %.1f\n" % (i / 10.0) for i in range(1, 13)]
@@ -4882,6 +4910,33 @@ class TestMonitor(Base):
         self.assertEqual(st6["severity"], "unknown")
         self.assertIn("invalid", st6["rules"]["error"].lower())
         self.assertTrue(any(g["kind"] == "rules_invalid" for g in st6["gaps"]))
+        # denied rules (replaced by a symlink): explicit denied status, unknown
+        valid_r3 = json.dumps({"version": "r3", "metrics": [{
+            "name": "energy_imbalance", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -0.01, "max": 0.01, "severity": "abnormal"}]})
+        target = self.case / "energy_rules_target.json"
+        target.write_text(valid_r3, encoding="utf-8")
+        rules.unlink()
+        rules.symlink_to(target)
+        self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "denied",
+                      timeout=6)
+        st7 = self.state_of(mid)
+        self.assertEqual(st7["severity"], "unknown")
+        self.assertIn("symlink", st7["rules"]["error"].lower())
+        self.assertTrue(any(g["kind"] == "rules_denied" for g in st7["gaps"]))
+        # restore regular rules file: needs fresh observation before normal
+        rules.unlink()
+        rules.write_text(valid_r3, encoding="utf-8")
+        self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "ok"
+                      and self.state_of(mid)["rules"].get("version") == "r3",
+                      timeout=6)
+        st8 = self.state_of(mid)
+        self.assertEqual(st8["severity"], "unknown")
+        self.assertIn("energy_imbalance",
+                      [m["rule"] for m in st8["rules_observation"]["missing_observations"]])
+        self.append_bytes(log, "energy = 0.001\n")
+        self.wait_for(lambda: "energy_imbalance" in self.state_of(mid)["metrics"]
+                      and self.state_of(mid)["severity"] == "normal", timeout=6)
         self.mon("stop", mid, "--wait", "5", "--json")
 
     def test_p0_4_same_line_multiple_ranks_all_matches_and_recovery(self):
@@ -5022,12 +5077,21 @@ class TestMonitor(Base):
         (theory / "derivation.md").write_text("Premise: steady conservation; check dimensions.\n",
                                               encoding="utf-8")
         (code / "solver.py").write_text("def flux(x):\n    return 2.0 * x\n", encoding="utf-8")
+        (theory / "dimensions.md").write_text(
+            "Check dimensions: E = m c^2 / t (wrong) vs E = m c^2.\n", encoding="utf-8")
         (data / "measurements.csv").write_text("id,value,unit\n1,0.81,1\n2,,1\n", encoding="utf-8")
+        (self.root / "project").mkdir()
+        (self.root / "project" / "notes.txt").write_text("draft v1; duplicate copy\n", encoding="utf-8")
         prompts = [
             (lit, "比较本地文献中的冲突数值，列出来源、页码/行号与适用条件；只读。", None),
             (theory, "纯理论任务：检查守恒推导前提与量纲，给出可复算步骤；只读。", None),
             (code, "跨文件算法追踪：解释 flux 的定义与单位，给出文件:行号；只读。", None),
             (data, "数据质量检查：找出缺失样本，报告字段/行号/单位；只读。", None),
+            (data, "实验设计审查：列出因素、对照、混淆与可区分预测；只读。", None),
+            (lit, "论文审稿：核对稿件主张与证据链，定位页码/章节/图号并保留反例；只读。", None),
+            (lit, "竞争性假设：至少列出两个可区分解释及判别证据；只读。", None),
+            (self.root / "project", "项目整理：只读盘点权威文件、重复副本与未覆盖项，不移动文件。", None),
+            (theory, "量纲检查：逐项检查 E = m c^2 / t 的量纲错误；只读。", None),
         ]
         sessions = []
         for d, task, extra in prompts:
@@ -5041,6 +5105,11 @@ class TestMonitor(Base):
             self.assertEqual(entries[-1]["prompt"], task)
             self.assertEqual(entries[-1]["tools"], ["Read", "Grep", "Glob"])
             sessions.append(dj["session_id"])
+        # Pure theory still requires a legal allowed cwd.
+        r_denied = self.run_cw(["run", "--cwd", str(self.outside), "--caller", "workflow",
+                                "纯理论任务：无需检查目录，但 cwd 必须合法；只读。"])
+        self.assertEqual(r_denied.returncode, 2)
+        self.assertEqual(self.parse(r_denied)["error_code"], "CWD_NOT_ALLOWED")
         # cross-directory read-only continuation and multi-turn follow-up
         r = self.run_cw(["run", "--cwd", str(theory), "--add-dir", str(code),
                          "--caller", "workflow", "独立审稿视角：结合 theory 与 solver_src 提出反例与遗漏；只读。"])

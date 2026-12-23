@@ -7226,7 +7226,24 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
 
     backlog = run_pass()
     _monitor_update_derived(state, alive=True, now=now)
-    candidate = bool(state.get("end_seen") or state.get("pid_exited"))
+    partial_end_like = False
+    for p in allowed_logs:
+        fs = files.get(p) or {}
+        pb = fs.get("partial_b64")
+        if not pb:
+            continue
+        try:
+            ptext = _monitor_b64decode(pb).decode("utf-8").rstrip("\r\n")
+        except Exception:
+            continue
+        try:
+            if any(pat.search(ptext) for pat in (end_patterns or [])):
+                partial_end_like = True
+                break
+        except Exception:
+            continue
+    candidate = bool(state.get("end_seen") or state.get("pid_exited")
+                     or partial_end_like)
     drain_rounds = 0
     drain_bytes = 0
     drain_incomplete = False
@@ -7351,7 +7368,11 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
 
     terminal = None
     spec = state.get("spec") or {}
-    if state.get("end_seen"):
+    post_end_fatal = bool(state.get("post_end_fatal") or any(
+        (files.get(p) or {}).get("post_end_fatal") for p in spec.get("logs") or []))
+    if post_end_fatal:
+        terminal = ("fatal_after_end", "failed")
+    elif state.get("end_seen"):
         if drain_incomplete:
             terminal = ("end_drain_incomplete", "failed")
         else:
@@ -7361,9 +7382,6 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
             terminal = ("pid_exit_drain_incomplete", "failed")
         else:
             terminal = ("abnormal_exit", "failed")
-    elif state.get("post_end_fatal") or any(
-            (files.get(p) or {}).get("post_end_fatal") for p in spec.get("logs") or []):
-        terminal = ("fatal_after_end", "failed")
     elif spec.get("stop_on_fatal") and any(
             a.get("kind") == "fatal_error" and not a.get("recovered")
             and not a.get("rule_superseded")
