@@ -2676,7 +2676,8 @@ def validate_session_arg(s):
     return s
 
 
-def _validate_legacy_pair(call, entry, init=None, sid=None, require_full=False):
+def _validate_legacy_pair(call, entry, init=None, sid=None, require_full=False,
+                          check_length=False):
     if not isinstance(call, dict):
         return False, "调用记录无效"
     call_sid = call.get("session_id")
@@ -2714,17 +2715,19 @@ def _validate_legacy_pair(call, entry, init=None, sid=None, require_full=False):
     if isinstance(call_ok, bool) and isinstance(entry_err, bool):
         if call_ok and entry_err:
             return False, "调用记录为成功但 result.is_error=true"
+    rc = call.get("result_chars")
+    text_len = len(entry.get("text") or "")
     if require_full:
         if not isinstance(call_err, bool) or not isinstance(entry_err, bool):
             return False, "缺少有效 is_error 校验字段"
         if not isinstance(call_ok, bool):
             return False, "调用记录缺少有效 ok 字段"
-        rc = call.get("result_chars")
         if type(rc) is not int or rc < 0:
             return False, "调用记录缺少有效 result_chars 字段"
-        text_len = len(entry.get("text") or "")
         if text_len != rc:
             return False, f"result 长度不一致（事件 {text_len}，调用记录 {rc}）"
+    elif check_length and type(rc) is int and rc >= 0 and text_len != rc:
+        return False, f"result 长度不一致（事件 {text_len}，调用记录 {rc}）"
     icwd = init.get("cwd") if isinstance(init, dict) else None
     ccwd = call.get("cwd")
     if isinstance(icwd, str) and icwd and isinstance(ccwd, str) and ccwd:
@@ -2739,7 +2742,8 @@ def _validate_legacy_pair(call, entry, init=None, sid=None, require_full=False):
     return True, None
 
 
-def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
+def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
+                       meta_invalid=None):
     results = []
     invalid_results = []
     segments = []
@@ -2903,6 +2907,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
     forced_uncertain = {}
     unassigned = []
     invalid_by_call_id = {}
+    meta_invalid_reason = meta_invalid or None
     for ir in invalid_results:
         cid = ir.get("call_id")
         if isinstance(cid, str) and cid:
@@ -2910,6 +2915,12 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
 
     def add_unassigned(entry, reason):
         unassigned.append((entry, reason))
+
+    if meta_invalid_reason:
+        for i in range(len(calls)):
+            forced_uncertain[i] = "关联不确定：session metadata 身份无效"
+        for e in results:
+            add_unassigned(e, "无法可靠关联：session metadata 身份无效")
 
     def entry_identity_problem(entry, call=None):
         if entry.get("call_id_conflict"):
@@ -2946,6 +2957,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
     for e in results:
         if e["call_id"]:
             marked_groups.setdefault(e["call_id"], []).append(e)
+    if meta_invalid_reason:
+        marked_groups = {}
     for cid, entries in marked_groups.items():
         if cid in dup_cid_indices:
             for idx in dup_cid_indices[cid]:
@@ -2993,6 +3006,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
     # that identity (never positional order).
     inherited_seen = set()
     for seg in segments:
+        if meta_invalid_reason:
+            break
         init_cid = seg["call_id"]
         if not init_cid:
             continue
@@ -3031,7 +3046,8 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
             forced_uncertain[idx] = "关联不确定：同一调用存在冲突的结果证据"
             inherited_seen.add(e["index"])
             continue
-        ok, msg = _validate_legacy_pair(calls[idx], e, seg, sid, require_full=False)
+        ok, msg = _validate_legacy_pair(calls[idx], e, seg, sid, require_full=False,
+                                        check_length=True)
         if ok:
             assignments[idx] = e
         else:
@@ -3040,7 +3056,9 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None):
             add_diag("legacy_validation_failed", "EvidenceMismatch", e["line"], msg)
         inherited_seen.add(e["index"])
 
-    unmarked_after = [e for e in results if not e["call_id"] and e["index"] not in inherited_seen]
+    unmarked_after = ([] if meta_invalid_reason else
+                      [e for e in results
+                       if not e["call_id"] and e["index"] not in inherited_seen])
     unseg_entries = [e for e in unmarked_after if e["segment_index"] is None]
     positional = [e for e in unmarked_after if e["segment_index"] is not None]
     legacy_failure_reason = None
@@ -3248,7 +3266,15 @@ def find_session(session_arg, allow_prefix=True, diagnostics=None):
 def cmd_show(args, cfg):
     diagnostics = []
     sid = find_session(args.session_id, allow_prefix=True, diagnostics=diagnostics)
-    meta = load_session_meta(sid, diagnostics)
+    meta, meta_problem, _meta_exists = inspect_session_meta(sid)
+    if meta_problem:
+        diagnostics.append({
+            "file": _sanitize_text(str(session_meta_path(sid))),
+            "line": 1,
+            "kind": "session_meta_invalid",
+            "error": "SessionMetaInvalid",
+            "message": _sanitize_text(meta_problem),
+        })
     call_entries = [(lineno, rec) for lineno, rec in read_call_records_with_lines(diagnostics)
                     if rec.get("session_id") == sid or rec.get("resume_of") == sid]
     calls = [rec for _lineno, rec in call_entries]
@@ -3267,7 +3293,7 @@ def cmd_show(args, cfg):
             print("transcript: (none)")
         return 0
     aligned = align_show_results(ev_path, sid, calls, meta, diagnostics,
-                                 call_lines=call_lines)
+                                 call_lines=call_lines, meta_invalid=meta_problem)
     diags = _dedupe_diagnostics(diagnostics)
     if args.json:
         out = {

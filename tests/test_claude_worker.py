@@ -1511,6 +1511,23 @@ class TestCallIntegration(Base):
         self.assertEqual(rt.returncode, 0, rt.stderr)
         self.assertNotIn("原始工作目录:", rt.stdout)
         self.assertIn("audit warning", rt.stderr)
+        # even marked results are not trusted while meta identity is contradictory
+        (st / "calls.jsonl").write_text(json.dumps({
+            "call_id": "c1", "caller": "x", "cwd": str(self.dirA),
+            "task": "T", "session_id": sid, "ok": True,
+            "is_error": False, "result_chars": 5}) + "\n", encoding="utf-8")
+        with open(evp, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "result", "is_error": False, "result": "rmeta",
+                "session_id": sid, "_claude_worker_call_id": "c1"}) + "\n")
+        rs2 = self.run_cw(["show", sid, "--json"], env_extra=env)
+        sj2 = json.loads(rs2.stdout)
+        self.assertIsNone(sj2["meta"])
+        self.assertEqual(sj2["call_results"][0]["status"], "uncertain")
+        self.assertEqual(sj2["results"], ["rmeta"])
+        self.assertEqual(len(sj2["unassigned_results"]), 1)
+        self.assertTrue(any(x["kind"] == "session_meta_invalid"
+                            for x in sj2["diagnostics"]))
         # malformed metadata also fails closed and is not overwritten
         mp.write_text("{not json", encoding="utf-8")
         r3 = self.run_cw(["resume", sid, "ECHO:no2"], env_extra=env)
