@@ -5909,8 +5909,11 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
                             rule_generation=rule_gen, match_index=match_index)
             return
         v = mu["value"]
+        nf_key_extra = f"metric:{name}{unit_suffix}"
+        if rule_gen is not None:
+            nf_key_extra += f"|rg:{rule_gen}"
         recovered = _monitor_recover_anomaly(
-            state, "non_finite", source, f"metric:{name}{unit_suffix}", now,
+            state, "non_finite", source, nf_key_extra, now,
             source_line={"line": line_no, "offset": byte_offset}, value=v,
             value_raw=str(token), reason="finite value observed in same generation",
             generation=gen, rule_generation=rule_gen)
@@ -7109,11 +7112,15 @@ def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=N
         fs["authorization_error"] = dinfo.get("error")
         fs["exists"] = False
         if not was_denied or old_err != dinfo.get("error"):
+            err_text = str(dinfo.get("error") or "")
+            gap_kind = ("log_symlink_refused" if "symlink" in err_text.lower()
+                        else "source_authorization_denied")
             gap = _monitor_append_gap(
-                state, p, "source_authorization_denied",
+                state, p, gap_kind,
                 f"source read denied by current authorization: {dinfo.get('code')}: "
                 f"{dinfo.get('error')}",
-                code=dinfo.get("code"), error=dinfo.get("error"))
+                code=dinfo.get("code"), error=dinfo.get("error"),
+                tail_recoverable=None)
             out["gap_events"].append(gap)
     for p in allowed_logs:
         fs = files.get(p)
