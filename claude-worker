@@ -1515,6 +1515,13 @@ def _iter_binary_physical_lines(path):
                 return
 
 
+def _jsonl_raw_init_like(raw):
+    try:
+        return re.search(br'"subtype"\s*:\s*"init"', raw) is not None
+    except Exception:
+        return False
+
+
 def iter_jsonl_records_full(path, diagnostics=None):
     """Yield (physical_lineno, dict_or_None, problem_kind_or_None).
 
@@ -1536,7 +1543,8 @@ def iter_jsonl_records_full(path, diagnostics=None):
                     diagnostics.append(_jsonl_diag(
                         path, lineno, "invalid_utf8", e,
                         detail=f"{e.reason} at byte {e.start} of line"))
-                yield lineno, None, "invalid_utf8"
+                yield lineno, None, ("invalid_utf8|init_like"
+                                     if _jsonl_raw_init_like(raw) else "invalid_utf8")
                 continue
             try:
                 obj, identity_dups = _json_loads_collect_identity_dups(text)
@@ -1544,7 +1552,8 @@ def iter_jsonl_records_full(path, diagnostics=None):
                 kind = "truncated_tail" if not terminated else "json_error"
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(path, lineno, kind, e))
-                yield lineno, None, kind
+                yield lineno, None, (kind + "|init_like"
+                                     if _jsonl_raw_init_like(raw) else kind)
                 continue
             if identity_dups:
                 if diagnostics is not None:
@@ -1552,7 +1561,9 @@ def iter_jsonl_records_full(path, diagnostics=None):
                         path, lineno, "duplicate_identity_key",
                         detail="duplicate identity key(s): " + ", ".join(identity_dups),
                         error_name="DuplicateIdentityKey"))
-                yield lineno, None, "duplicate_identity_key"
+                yield lineno, None, ("duplicate_identity_key|init_like"
+                                     if _jsonl_raw_init_like(raw)
+                                     else "duplicate_identity_key")
                 continue
             cp = _first_lone_surrogate(obj)
             if cp is not None:
@@ -1561,14 +1572,17 @@ def iter_jsonl_records_full(path, diagnostics=None):
                         path, lineno, "invalid_unicode",
                         detail=f"isolated surrogate code point U+{cp:04X}",
                         error_name="UnicodeError"))
-                yield lineno, None, "invalid_unicode"
+                yield lineno, None, ("invalid_unicode|init_like"
+                                     if _jsonl_raw_init_like(raw) else "invalid_unicode")
                 continue
             if not isinstance(obj, dict):
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(
                         path, lineno, "invalid_record_type",
                         detail=f"expected JSON object, got {type(obj).__name__}"))
-                yield lineno, None, "invalid_record_type"
+                yield lineno, None, ("invalid_record_type|init_like"
+                                     if _jsonl_raw_init_like(raw)
+                                     else "invalid_record_type")
                 continue
             yield lineno, obj, None
     except OSError as e:
@@ -3136,13 +3150,18 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     if ev_path is not None and ev_path.is_file() and not ev_path.is_symlink():
         for lineno, msg, problem in iter_jsonl_records_full(ev_path, diagnostics):
             if problem is not None:
-                add_diag("event_boundary_broken", "CorruptEventBoundary", lineno,
-                         f"skipped/corrupt event record ({problem}) breaks "
-                         "init call_id inheritance")
-                if current is not None:
+                base_problem = str(problem).split("|", 1)[0]
+                init_like = "|init_like" in str(problem)
+                if diagnostics is not None:
+                    for d in reversed(diagnostics):
+                        if d.get("file") == _sanitize_text(str(ev_path)) and d.get("line") == lineno:
+                            d["boundary_effect"] = "init_call_id_inheritance_interrupted"
+                            d["init_like"] = init_like
+                            break
+                if current is not None and init_like:
                     current["corrupt_boundary"] = True
                     current["corrupt_boundary_line"] = lineno
-                    current["corrupt_boundary_problem"] = problem
+                    current["corrupt_boundary_problem"] = base_problem
                 current = None
                 last_corrupt_line = lineno
                 had_corrupt = True
@@ -3676,8 +3695,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
     for seg in segments:
         if seg.get("corrupt_boundary") and seg.get("call_id"):
             cidx = call_map.get(seg.get("call_id"))
-            if (cidx is not None and assignments[cidx] is None
-                    and call_lines and cidx < len(call_lines)):
+            if cidx is not None and assignments[cidx] is None:
                 force(cidx, "关联不确定：init 事件段存在损坏/可疑事件边界，"
                             "后续结果继承已中断")
 

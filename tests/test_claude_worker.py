@@ -2114,10 +2114,41 @@ class TestAuditUnicodeAndAlignment(Base):
                          ["uncertain", "uncertain"])
         self.assertEqual(len(sj["unassigned_results"]), 2)
 
-        # positive control: call_ids match calls and init boundaries validate
+        # equal-length, same-cwd historical segments have multiple valid
+        # mappings; tightened semantic: cannot uniquely assign -> uncertain
+        # with both results retained in unassigned_results.
         st, env = build("legacy_meta_ok", ["A", "B"], ["A", "B"],
                         {"session_id": sid, "original_cwd": str(self.dirA),
                          "call_ids": ["cidA", "cidB"]})
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual([x["result"] for x in sj["call_results"]],
+                         [None, None])
+        self.assertEqual(sorted(u["result"] for u in sj["unassigned_results"]),
+                         ["resA", "resB"])
+        # positive control with distinct cwd evidence yields a unique mapping
+        st, env = build("legacy_meta_unique", ["A", "B"], ["A", "B"],
+                        {"session_id": sid, "original_cwd": str(self.dirA),
+                         "call_ids": ["cidA", "cidB"]})
+        calls_path = st / "calls.jsonl"
+        calls_mut = []
+        for line in calls_path.read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            r["cwd"] = str(self.dirA) if r["call_id"] == "cidA" else str(self.dirB)
+            calls_mut.append(json.dumps(r))
+        calls_path.write_text("\n".join(calls_mut) + "\n", encoding="utf-8")
+        ev_path = st / "events" / f"{sid}.jsonl"
+        ev_mut = []
+        idx = 0
+        for line in ev_path.read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            if r.get("subtype") == "init":
+                r["cwd"] = str(self.dirA) if idx == 0 else str(self.dirB)
+                idx += 1
+            ev_mut.append(json.dumps(r))
+        ev_path.write_text("\n".join(ev_mut) + "\n", encoding="utf-8")
         sj = self.strict_json(self.run_cw(["show", sid, "--json"],
                                           env_extra=env).stdout)
         self.assertEqual([x["status"] for x in sj["call_results"]],
