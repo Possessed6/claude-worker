@@ -7413,7 +7413,10 @@ def _monitor_anomaly_summary(a):
         "physical_time", "iteration", "phase", "recovered", "recovered_at",
         "recovered_line", "recovered_offset", "recovered_value", "duration_s",
         "snippet", "first_snippet", "last_snippet", "rule_min", "rule_max",
-        "previous_value", "gap_kind",
+        "previous_value", "gap_kind", "source_unit", "column", "last_column",
+        "last_source_unit", "evidence_path", "last_evidence_path",
+        "rule_generation", "rule_version", "rule_superseded", "match_index",
+        "line_end_offset", "unterminated_tail",
     ]
     out = {k: a.get(k) for k in keep if k in a}
     out["status"] = "recovered" if a.get("recovered") else "open"
@@ -7428,10 +7431,11 @@ def _monitor_anomaly_summary(a):
     return out
 
 
-def _monitor_metrics_view(state, full=False):
-    metrics = state.get("metrics") or {}
+def _monitor_metrics_dict_view(metrics_dict, full=False):
     out = {}
-    for name, m in metrics.items():
+    for name, m in (metrics_dict or {}).items():
+        if not isinstance(m, dict):
+            continue
         if full:
             out[name] = m
         else:
@@ -7439,15 +7443,22 @@ def _monitor_metrics_view(state, full=False):
                     "unit", "unit_stated", "first", "last", "min", "max", "min_at",
                     "max_at", "first_at", "last_at", "trend", "non_monotonic",
                     "unchanged_samples", "last_raw", "last_is_finite",
-                    "last_to_first_ratio", "max_to_last_ratio"]
+                    "last_to_first_ratio", "max_to_last_ratio", "source",
+                    "generation", "rule_generation", "rule", "by_unit"]
             out[name] = {k: m.get(k) for k in keys if k in m}
             out[name]["recent_values"] = [r.get("value") for r in (m.get("recent") or [])]
     return out
 
 
+def _monitor_metrics_view(state, full=False):
+    return _monitor_metrics_dict_view(state.get("metrics") or {}, full=full)
+
+
 def _monitor_build_report(state, kind="manual", full=False, live_status=None, focus_ids=None,
                           report_seq=None):
     now = _monitor_now()
+    if state.get("spec") is not None and state.get("files") is not None:
+        _monitor_update_derived(state, alive=(live_status != "interrupted"), now=now)
     anomalies = list(state.get("anomalies") or [])
     active = [a for a in anomalies if not a.get("recovered")]
     recovered = [a for a in anomalies if a.get("recovered")]
@@ -7463,11 +7474,27 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
     metrics_all = state.get("metrics") or {}
     residuals = {k: v for k, v in metric_view.items()
                  if k.startswith("residual.")}
-    rule_names = list(state.get("rule_metric_names") or [])
+    rules_obs = state.get("rules_observation") or {}
+    rule_names = list(state.get("rule_metric_names") or
+                      (state.get("rules") or {}).get("rule_names") or [])
     rule_metrics = {n: metric_view[n] for n in rule_names if n in metric_view}
     other_metrics = {k: v for k, v in metric_view.items()
                      if not k.startswith("residual.") and k not in rule_metrics}
-    unavailable_rules = [n for n in rule_names if n not in metrics_all]
+    missing_rule_obs = rules_obs.get("missing_observations") or []
+    unavailable_names = []
+    for n in rule_names:
+        if n not in metrics_all:
+            unavailable_names.append(n)
+    for mo in missing_rule_obs:
+        if mo.get("rule") and mo["rule"] not in unavailable_names:
+            unavailable_names.append(mo["rule"])
+    unavailable_rules = unavailable_names
+    metrics_by_source_view = {}
+    for p, mv in (state.get("metrics_by_source") or {}).items():
+        metrics_by_source_view[p] = {
+            "generation": mv.get("generation"),
+            "metrics": _monitor_metrics_dict_view(mv.get("metrics") or {}, full=full),
+        }
     files = state.get("files") or {}
     sources = []
     for p, fs in files.items():
@@ -7489,15 +7516,61 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
             "read_ranges": (fs.get("read_ranges") if full else
                             (fs.get("read_ranges") or [])[-5:]),
             "partial_b64_present": bool(fs.get("partial_b64")),
+            "physical_time": fs.get("physical_time"),
+            "iteration": fs.get("iteration"), "phase": fs.get("phase"),
+            "time_rollbacks": fs.get("time_rollbacks", 0),
+            "rewrites": fs.get("rewrites", 0),
+            "end_seen": bool(fs.get("end_seen")) and fs.get("end_generation") == fs.get("generation"),
+            "end_line": fs.get("end_line") if fs.get("end_generation") == fs.get("generation") else None,
+            "end_offset": fs.get("end_offset") if fs.get("end_generation") == fs.get("generation") else None,
+            "end_invalidated": bool(fs.get("end_invalidated")),
+            "post_end_fatal": bool(fs.get("post_end_fatal")),
+            "authorization_denied": bool(fs.get("authorization_denied")),
+            "authorization_error": fs.get("authorization_error"),
+            "last_rotated_tail": fs.get("last_rotated_tail"),
+            "last_rewrite": fs.get("last_rewrite"),
+            "metrics_present": sorted((fs.get("metrics") or {}).keys())[:50],
         })
     gaps = list(state.get("gaps") or [])
     missing = [p for p, fs in files.items() if not fs.get("exists")]
     unknowns = []
+    auth = state.get("authorization") or {}
+    auth_errors = auth.get("errors") or []
+    if not auth.get("ok", True) or auth.get("config_error"):
+        unknowns.append("authorization_failed: " + "; ".join(
+            str(e.get("error")) for e in auth_errors) if auth_errors
+            else "authorization_failed: " + str(auth.get("config_error")))
+    denied_sources = [p for p, sa in (auth.get("sources") or {}).items()
+                      if not sa.get("ok", True)]
+    if denied_sources:
+        unknowns.append("denied_log_sources: " + ", ".join(denied_sources))
     if missing:
         unknowns.append("missing_log_sources: " + ", ".join(missing))
     unreadable = [p for p, fs in files.items() if fs.get("read_errors")]
     if unreadable:
         unknowns.append("log_read_errors: " + ", ".join(unreadable))
+    rules_info = state.get("rules") or {}
+    if state.get("spec", {}).get("rules_path") and rules_info.get("status") != "ok":
+        unknowns.append(
+            "rules_unavailable: status=" + str(rules_info.get("status")) +
+            " path=" + str(rules_info.get("path")) +
+            " error=" + str(rules_info.get("error")) +
+            " generation=" + str(rules_info.get("generation")))
+    if missing_rule_obs:
+        unknowns.append("rule_observations_incomplete: " + "; ".join(
+            f"{m.get('source')}#g{m.get('generation')}:{m.get('rule')}({m.get('reason')})"
+            for m in missing_rule_obs[:50]))
+    if state.get("drain_incomplete"):
+        unknowns.append(
+            f"bounded_drain_incomplete: backlog_bytes={state.get('drain_backlog_bytes')} "
+            "- coverage is incomplete and normal completion is not claimed")
+    unresolved_gaps = [g for g in (state.get("gaps") or [])
+                       if _monitor_unresolved_tail_gap(g)]
+    if unresolved_gaps:
+        unknowns.append(
+            "unrecovered_log_gaps: " + ", ".join(
+                f"{g.get('kind')}@{g.get('source')}:{g.get('credibility')}"
+                for g in unresolved_gaps[-10:]))
     if int(state.get("unparsed_lines_total", 0)) > 0:
         unknowns.append(
             f"{state.get('unparsed_lines_total')} log lines were not recognized by built-in "
@@ -7594,6 +7667,11 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
     eta_hint = ("unavailable: no target physical time/end time configured")
     simulation_info = {
         "status": sim_status,
+        "source_states": state.get("source_states") or {},
+        "end_sources": state.get("end_sources") or [],
+        "sources_not_ended": state.get("sources_not_ended") or [],
+        "end_invalidations": state.get("end_invalidations", 0),
+        "post_end_fatal": bool(state.get("post_end_fatal")),
         "progress_state": progress_state,
         "progress_note": ("log growth/no-growth is not proof of solver health; "
                           "long compute phases may legitimately write nothing"),
@@ -7625,8 +7703,15 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "time_rollbacks": state.get("time_rollbacks"),
         "last_final_reason": state.get("final_reason"),
     }
+    residuals_by_source = {}
+    for p, mv in metrics_by_source_view.items():
+        residuals_by_source[p] = {
+            "generation": mv.get("generation"),
+            "residuals": {k: v for k, v in mv["metrics"].items()
+                          if k.startswith("residual.")}}
     numerical = {
         "residual_observations": residuals,
+        "residual_observations_by_source": residuals_by_source,
         "courant_mean": metric_view.get("courant_mean"),
         "courant_max": metric_view.get("courant_max"),
         "deltaT": metric_view.get("deltaT"),
@@ -7644,10 +7729,21 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "caveat": ("residual decreases alone do not establish physical correctness or "
                    "convergence; no universal scientific thresholds are applied"),
     }
+    observed_by_source = {}
+    for p, mv in metrics_by_source_view.items():
+        observed_by_source[p] = {
+            "generation": mv.get("generation"),
+            "metrics": {n: mv["metrics"][n] for n in rule_names
+                        if n in mv["metrics"]},
+        }
     coupling = {
         "configured_rule_metrics": rule_names,
         "observed_rule_metrics": rule_metrics,
+        "observed_rule_metrics_by_source": observed_by_source,
         "unavailable_rule_metrics": unavailable_rules,
+        "missing_rule_observations": missing_rule_obs,
+        "stale_rule_metrics": rules_obs.get("stale_rule_metrics") or [],
+        "rules_observation": rules_obs,
         "note": ("custom metrics (wall heat flux, interface transfer, mass/energy "
                  "conservation, coupling rounds, etc.) are parsed only from explicit "
                  "rules; missing metrics are marked unavailable/unknown, never fabricated"),
@@ -7665,7 +7761,17 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "time_rollbacks": state.get("time_rollbacks"),
         "rotations": sum(int(fs.get("rotations", 0)) for fs in files.values()),
         "truncations": sum(int(fs.get("truncations", 0)) for fs in files.values()),
+        "rewrites": sum(int(fs.get("rewrites", 0)) for fs in files.values()),
         "read_errors": sum(int(fs.get("read_errors", 0)) for fs in files.values()),
+        "credibility": state.get("coverage_credibility", "unknown"),
+        "drain_rounds_last": state.get("drain_rounds_last", 0),
+        "drain_incomplete": bool(state.get("drain_incomplete")),
+        "drain_backlog_bytes": state.get("drain_backlog_bytes", 0),
+        "continuity_window_bytes": state.get("continuity_window_bytes",
+                                             MONITOR_CONTINUITY_WINDOW_BYTES),
+        "end_sources": state.get("end_sources") or [],
+        "sources_not_ended": state.get("sources_not_ended") or [],
+        "unresolved_gap_count": len(unresolved_gaps),
         "recoveries": state.get("recoveries") or [],
         "pauses": state.get("pauses") or [],
         "run_segments": (state.get("run_segments") or []),
@@ -7685,6 +7791,11 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "usage_totals": state.get("model_usage_totals"),
         "analyses": ((state.get("model_analyses") or []) if full
                      else (state.get("model_analyses") or [])[-3:]),
+        "skipped": ((state.get("model_skipped") or []) if full
+                    else (state.get("model_skipped") or [])[-5:]),
+        "policy": ("one analysis attempt per scheduled report due period when enabled; "
+                   "no catch-up burst; skipped without request when max_model_requests or "
+                   "budget exhausted; timeout/failure counted and does not stop monitoring"),
         "savings_statement": ("worker token usage is not equivalent to Codex token savings; "
                               "no savings percentage is claimed"),
     }
@@ -7694,6 +7805,11 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "监测器不修改求解器/参数/日志，不自动停止或重启仿真；任何干预由主 Agent 或用户决定。",
         "日志缺失、截断、轮转、暂停、时间回退和监测恢复均在 coverage.gaps 保留；没有 --pid 时无法观测进程异常退出。",
         "日志未声明的单位保持 null/未知；缺失指标和未观测规则指标明确列为 unknown/unavailable。",
+        "规则缺失/无效/拒读/变化会显式记录并进入 unknown；旧规则代际的指标值标为 stale，恢复后需重新观测才可视为当前有效。",
+        "同名指标按来源路径与代际隔离；时间回退比较、指标、异常恢复和正常结束状态均按来源/代际处理；单源 End 不会提前结束多源监测。",
+        "原地截断/重写通过固定重叠窗口比对检测；保留窗口前缀不变的重写与追加无法区分，报告披露 continuity_window_bytes。",
+        "日志轮转时尽量耗尽旧 inode 尾部并处理尾部残缺行；旧文件丢失或超出有界排空时记录缺口与可信度，不提供“绝不丢数据”的绝对保证。",
+        "监测器不会修改/停止/重启求解器；权限收紧后撤权路径不再读取并记录拒绝原因。",
         "本报告区分事实、推断与限制；未验证的推测不会写成结论。",
     ]
     facts = [
@@ -7702,7 +7818,12 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         f"recognized_lines={state.get('recognized_lines_total')}",
         f"simulation_status={sim_status} data_status={data_status} severity={severity}",
         f"anomalies_total={len(anomalies)} active={len(active)} recovered={len(recovered)}",
-        f"end_marker_seen={bool(state.get('end_seen'))} time_rollbacks={state.get('time_rollbacks', 0)}",
+        f"end_marker_seen={bool(state.get('end_seen'))} end_sources={state.get('end_sources')} "
+        f"time_rollbacks={state.get('time_rollbacks', 0)}",
+        f"rules_status={rules_info.get('status')} rules_generation={state.get('rules_generation')} "
+        f"rules_version_id={rules_info.get('version_id')}",
+        f"data_status={data_status} coverage_credibility={state.get('coverage_credibility')} "
+        f"authorization_ok={bool(auth.get('ok', True))}",
     ]
     report_seq = int(report_seq if report_seq is not None
                      else int(state.get("report_seq", 0)) + 1)
@@ -7761,6 +7882,26 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "anomalies": anomalies_out,
         "evidence_index": evidence_index,
         "metrics": metric_view,
+        "metrics_by_source": metrics_by_source_view,
+        "rules": {
+            "required": bool(spec.get("rules_path")),
+            "path": spec.get("rules_path"),
+            "status": rules_info.get("status"),
+            "error": rules_info.get("error"),
+            "sha256": rules_info.get("sha256"),
+            "version": rules_info.get("version"),
+            "version_id": rules_info.get("version_id"),
+            "generation": state.get("rules_generation"),
+            "rule_names": rule_names,
+            "requirements": rules_info.get("requirements") or [],
+            "last_known": rules_info.get("last_known"),
+            "observation": rules_obs,
+        },
+        "authorization": auth,
+        "coverage_credibility": state.get("coverage_credibility", "unknown"),
+        "source_states": state.get("source_states") or {},
+        "end_sources": state.get("end_sources") or [],
+        "sources_not_ended": state.get("sources_not_ended") or [],
         "coverage": coverage,
         "model": model_stats,
         "facts": facts,
@@ -7973,18 +8114,27 @@ def _monitor_model_analysis(cfg, root, state, purpose, question=None):
     spec = state.get("spec") or {}
     if not spec.get("model_analysis"):
         return None
+    def _record_skip(reason, detail):
+        rec = {"at": _monitor_iso(), "purpose": purpose, "skipped": reason,
+               "detail": detail}
+        sk = state.setdefault("model_skipped", [])
+        sk.append(rec)
+        if len(sk) > 50:
+            del sk[:len(sk) - 50]
+        return {"ok": False, "skipped": reason, "detail": detail}
+
     max_req = int(spec.get("max_model_requests") or 0)
     if int(state.get("model_requests", 0)) >= max_req:
-        return {"ok": False, "skipped": "max_model_requests_reached",
-                "detail": f"{state.get('model_requests', 0)}/{max_req}"}
+        return _record_skip("max_model_requests_reached",
+                            f"{state.get('model_requests', 0)}/{max_req}")
     budget = spec.get("budget_usd")
     spent = float(state.get("model_cost_usd_total") or 0.0)
     remaining_budget = None
     if budget is not None and float(budget) > 0:
         remaining_budget = float(budget) - spent
         if remaining_budget <= 0:
-            return {"ok": False, "skipped": "budget_exhausted",
-                    "detail": f"spent={spent:.6f} budget={budget:.6f}"}
+            return _record_skip("budget_exhausted",
+                                f"spent={spent:.6f} budget={budget:.6f}")
     timeout = float(spec.get("model_timeout_s") or 120.0)
     snap = _monitor_build_report(state, kind="model_input", full=False,
                                  live_status=state.get("effective_status"))
@@ -8356,16 +8506,19 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
                 old_spec = dict(state.get("spec") or {})
                 new_spec = _monitor_apply_update_spec(cfg, state, req.get("spec") or {})
                 state["spec"] = new_spec
-                rules_spec = _monitor_load_rules(new_spec.get("rules_path"), cfg)
-                rules_holder["rules"] = _monitor_compile_rules(rules_spec)
-                state["rule_metric_names"] = [r["name"] for r in rules_spec.get("metrics") or []]
+                now2 = _monitor_now()
+                auth_new = _monitor_spec_authorization(cfg, new_spec)
+                state["authorization"] = auth_new
+                rules_holder["rules"] = _monitor_refresh_rules(
+                    cfg, root, state, now2, explicit=False,
+                    authorization=auth_new)
                 end_holder["patterns"] = _monitor_compile_regexes(
                     new_spec.get("end_patterns") or [MONITOR_END_PATTERN_DEFAULT],
                     "end_patterns")
-                now2 = _monitor_now()
                 state["next_check_at"] = now2
                 state["next_report_at"] = min(float(state.get("next_report_at") or now2),
                                               now2 + float(new_spec.get("report_interval_s") or 900.0))
+                _monitor_update_derived(state, alive=True, now=now2)
                 changed = sorted(k for k in set(old_spec) | set(new_spec)
                                  if old_spec.get(k) != new_spec.get(k))
                 _monitor_append_jsonl(_monitor_events_path(root), {
@@ -8447,6 +8600,31 @@ def _monitor_finalize(cfg, root, state, reason, final_status):
     return report
 
 
+def _monitor_auth_block_reason(auth):
+    if not isinstance(auth, dict):
+        return None
+    if auth.get("config_error"):
+        return "config invalid: " + str(auth.get("config_error"))
+    cwd = auth.get("cwd") or {}
+    if not cwd.get("ok", True):
+        return "monitor cwd not authorized: " + str(cwd.get("error"))
+    return None
+
+
+def _monitor_rules_sig(state):
+    r = state.get("rules") or {}
+    return (r.get("path"), r.get("status"), r.get("sha256"), r.get("version"),
+            r.get("generation"), r.get("error"), r.get("version_id"))
+
+
+def _monitor_auth_sig(state):
+    a = state.get("authorization") or {}
+    return (bool(a.get("ok")),
+            a.get("config_error"),
+            tuple((e.get("kind"), e.get("path"), e.get("code"), e.get("error"))
+                  for e in (a.get("errors") or [])))
+
+
 def _monitor_daemon_main(cfg, mid):
     _monitor_validate_id(mid)
     try:
@@ -8498,27 +8676,22 @@ def _monitor_daemon_main(cfg, mid):
             state["status"] = "paused" if state.get("paused") else "running"
         state["daemon_pid"] = os.getpid()
         state["daemon_last_heartbeat"] = now
-        spec = state.get("spec") or {}
-        try:
-            rules_spec = _monitor_load_rules(spec.get("rules_path"), cfg)
-            rules_holder = {"rules": _monitor_compile_rules(rules_spec)}
-            state["rule_metric_names"] = [r["name"] for r in rules_spec.get("metrics") or []]
-        except Exception as e:
-            state["monitor_errors"] = int(state.get("monitor_errors", 0)) + 1
-            state["last_monitor_error"] = truncate_text(redact_text(str(e)), 1000)
-            state["rule_metric_names"] = []
-            rules_holder = {"rules": _monitor_compile_rules(None)}
-            _monitor_append_jsonl(_monitor_events_path(root), {
-                "ts": _monitor_iso(), "monitor_id": mid, "event": "monitor_error",
-                "error": "rules_load_failed", "message": state["last_monitor_error"]})
+        cfg_holder = {"cfg": cfg, "error": None}
+        cfg_cur, cfg_err, auth = _monitor_refresh_authorization(cfg_holder, state, root, now)
+        cfg_block = cfg_err or _monitor_auth_block_reason(auth)
+        rules_holder = {"rules": _monitor_refresh_rules(
+            cfg_cur, root, state, now, explicit=False, authorization=auth,
+            cfg_error=cfg_block)}
         try:
             end_patterns = _monitor_compile_regexes(
-                spec.get("end_patterns") or [MONITOR_END_PATTERN_DEFAULT], "end_patterns")
+                (state.get("spec") or {}).get("end_patterns") or [MONITOR_END_PATTERN_DEFAULT],
+                "end_patterns")
         except Exception:
             end_patterns = _monitor_compile_regexes([MONITOR_END_PATTERN_DEFAULT], "end_patterns")
         end_holder = {"patterns": end_patterns}
         _monitor_update_derived(state, alive=True, now=now)
         _monitor_save_state(root, state)
+        spec = state.get("spec") or {}
         _monitor_append_jsonl(_monitor_events_path(root), {
             "ts": _monitor_iso(), "monitor_id": mid,
             "event": ("monitor_recovered" if recovery else "monitor_started"),
@@ -8528,7 +8701,8 @@ def _monitor_daemon_main(cfg, mid):
                 "duration_s", "max_checks", "pid", "model_analysis",
                 "max_model_requests", "budget_usd", "stop_on_status", "stop_on_fatal")}})
         if recovery:
-            _monitor_emit_report(cfg, root, state, kind="recovery", focus_ids=[], full=True)
+            _monitor_emit_report(cfg_cur or cfg, root, state, kind="recovery",
+                                 focus_ids=[], full=True)
             _monitor_save_state(root, state)
         shutdown = {"signum": None}
 
@@ -8540,59 +8714,113 @@ def _monitor_daemon_main(cfg, mid):
                 signal.signal(sig, _sig)
             except Exception:
                 pass
+
+        def finalize(reason, final_status, loop_now):
+            cfg_f = cfg_holder.get("cfg") or cfg
+            try:
+                auth_now = state.get("authorization") or {}
+                if (not auth_now.get("config_error")
+                        and (auth_now.get("cwd") or {}).get("ok", True)):
+                    _monitor_finalize_drain(
+                        cfg_f, root, state, rules_holder["rules"],
+                        end_holder["patterns"], loop_now)
+            except Exception as e:
+                state["monitor_errors"] = int(state.get("monitor_errors", 0)) + 1
+                state["last_monitor_error"] = truncate_text(
+                    redact_text(f"finalize drain error: {type(e).__name__}: {e}"), 1000)
+            return _monitor_finalize(cfg_f, root, state, reason, final_status)
+
         while True:
             loop_now = _monitor_now()
             try:
-                stop_req, changed = _monitor_process_requests(
-                    cfg, root, state, rules_holder, end_holder, loop_now)
+                prev_auth_sig = _monitor_auth_sig(state)
+                prev_rules_sig = _monitor_rules_sig(state)
+                cfg_cur, cfg_err, auth = _monitor_refresh_authorization(
+                    cfg_holder, state, root, loop_now)
+                cfg_block = cfg_err or _monitor_auth_block_reason(auth)
+                rules_holder["rules"] = _monitor_refresh_rules(
+                    cfg_cur, root, state, loop_now, explicit=False,
+                    authorization=auth, cfg_error=cfg_block)
+                changed = False
+                if (_monitor_auth_sig(state) != prev_auth_sig
+                        or _monitor_rules_sig(state) != prev_rules_sig):
+                    changed = True
+                    state["next_check_at"] = min(
+                        float(state.get("next_check_at") or loop_now), loop_now)
+                stop_req, req_changed = _monitor_process_requests(
+                    cfg_cur or cfg_holder.get("cfg") or cfg, root, state,
+                    rules_holder, end_holder, loop_now)
+                if req_changed:
+                    changed = True
                 if state.get("stop_requested") or stop_req:
-                    _monitor_finalize(cfg, root, state,
-                                      state.get("stop_reason") or "stop_requested",
-                                      "stopped")
+                    finalize(state.get("stop_reason") or "stop_requested",
+                             "stopped", _monitor_now())
                     break
                 if shutdown["signum"] is not None:
-                    _monitor_finalize(cfg, root, state,
-                                      f"signal_{shutdown['signum']}", "stopped")
+                    finalize(f"signal_{shutdown['signum']}", "stopped",
+                             _monitor_now())
                     break
                 if state.get("paused"):
                     state["daemon_last_heartbeat"] = loop_now
                     if changed:
                         _monitor_save_state(root, state)
-                    time.sleep(max(0.02, min(0.2, float(state["spec"].get("control_poll_s") or 1.0))))
+                    time.sleep(max(0.02, min(0.2, float(
+                        state["spec"].get("control_poll_s") or 1.0))))
                     continue
                 spec_now = state.get("spec") or {}
                 dur = spec_now.get("duration_s")
                 if dur is not None and _monitor_active_elapsed(state, loop_now) >= float(dur):
-                    _monitor_finalize(cfg, root, state, "duration", "stopped")
+                    finalize("duration", "stopped", loop_now)
                     break
                 max_checks = spec_now.get("max_checks")
                 if max_checks is not None and int(state.get("checks", 0)) >= int(max_checks):
-                    _monitor_finalize(cfg, root, state, "max_checks", "stopped")
+                    finalize("max_checks", "stopped", loop_now)
                     break
                 if loop_now >= float(state.get("next_check_at") or 0):
                     perf = _monitor_perform_check(
-                        cfg, root, state, rules_holder["rules"],
-                        end_holder["patterns"], now=loop_now)
+                        cfg_cur or cfg_holder.get("cfg") or cfg, root, state,
+                        rules_holder["rules"], end_holder["patterns"], now=loop_now)
                     state["daemon_last_heartbeat"] = _monitor_now()
                     _monitor_save_state(root, state)
                     if perf.get("terminal"):
                         reason, final_status = perf["terminal"]
-                        _monitor_finalize(cfg, root, state, reason, final_status)
+                        finalize(reason, final_status, _monitor_now())
                         break
-                    continue_wait = True
-                if loop_now >= float(state.get("next_report_at") or 0):
+                report_now = _monitor_now()
+                if report_now >= float(state.get("next_report_at") or 0):
+                    old_due = float(state.get("next_report_at") or report_now)
                     spec_now = state.get("spec") or {}
-                    if spec_now.get("model_analysis"):
-                        _monitor_model_analysis(cfg, root, state, "scheduled_report")
-                    _monitor_emit_report(cfg, root, state, kind="scheduled",
+                    ri = float(spec_now.get("report_interval_s") or 900.0)
+                    missed = max(0, int((report_now - old_due) / ri)) if ri > 0 else 0
+                    sched = state.setdefault("scheduler", {})
+                    sched["scheduled_report_count"] = int(sched.get("scheduled_report_count", 0)) + 1
+                    sched["missed_report_periods"] = int(sched.get("missed_report_periods", 0)) + missed
+                    sched["last_scheduled_report_due"] = _monitor_iso(old_due)
+                    auth_now = state.get("authorization") or {}
+                    auth_ok = (bool(auth_now.get("ok", True))
+                               and not auth_now.get("config_error")
+                               and (auth_now.get("cwd") or {}).get("ok", True))
+                    if spec_now.get("model_analysis") and auth_ok:
+                        model_rec = _monitor_model_analysis(
+                            cfg_cur or cfg_holder.get("cfg") or cfg, root, state,
+                            "scheduled_report")
+                        sched["last_model_trigger_at"] = _monitor_iso()
+                        sched["last_model_request_index"] = state.get("model_requests", 0)
+                        sched["last_model_result"] = (
+                            "ok" if isinstance(model_rec, dict) and model_rec.get("ok")
+                            else (model_rec.get("skipped") if isinstance(model_rec, dict)
+                                  else "not_run"))
+                    _monitor_emit_report(cfg_cur or cfg_holder.get("cfg") or cfg,
+                                         root, state, kind="scheduled",
                                          focus_ids=[], full=True)
-                    state["next_report_at"] = loop_now + float(
-                        spec_now.get("report_interval_s") or 900.0)
+                    state["next_report_at"] = _monitor_advance_due(
+                        old_due, ri, _monitor_now())
+                    sched["last_scheduled_report_at"] = _monitor_iso()
+                    sched["next_scheduled_report_at"] = state["next_report_at"]
                     _monitor_save_state(root, state)
-                if changed and not state.get("paused"):
+                if changed:
                     _monitor_save_state(root, state)
                 state["daemon_last_heartbeat"] = _monitor_now()
-                # sleep until next control/file/check/report event, bounded
                 now_after = _monitor_now()
                 due = []
                 for k in ("next_check_at", "next_report_at"):
@@ -8609,7 +8837,8 @@ def _monitor_daemon_main(cfg, mid):
                 time.sleep(wait_s)
             except WorkerError as e:
                 state["monitor_errors"] = int(state.get("monitor_errors", 0)) + 1
-                state["last_monitor_error"] = truncate_text(redact_text(f"{e.code}: {e.message}"), 1000)
+                state["last_monitor_error"] = truncate_text(
+                    redact_text(f"{e.code}: {e.message}"), 1000)
                 _monitor_append_jsonl(_monitor_events_path(root), {
                     "ts": _monitor_iso(), "monitor_id": mid, "event": "monitor_error",
                     "error_code": e.code, "message": state["last_monitor_error"]})
@@ -8635,7 +8864,6 @@ def _monitor_daemon_main(cfg, mid):
                 pass
             os.close(lock_fd)
     return 0
-
 
 def _monitor_launch_daemon(spec, root):
     log_path = root / "daemon.log"
