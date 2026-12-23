@@ -1662,14 +1662,18 @@ def _meta_diagnostic(sid, detail):
     p = session_meta_path(sid)
     line = detail.get("line") if detail else None
     msg = detail.get("problem") if detail else "invalid session metadata"
-    return {
+    out = {
         "file": _sanitize_text(str(p)),
         "line": line,
-        "kind": detail.get("kind", "session_meta_invalid") if detail else "session_meta_invalid",
+        "kind": "session_meta_invalid",
         "error": "SessionMetaInvalid",
         "message": _sanitize_text(msg),
-        **({"fields": detail.get("fields")} if detail and detail.get("fields") else {}),
     }
+    if detail and detail.get("kind"):
+        out["reason"] = detail["kind"]
+    if detail and detail.get("fields"):
+        out["fields"] = detail["fields"]
+    return out
 
 
 def load_session_meta(sid, diagnostics=None):
