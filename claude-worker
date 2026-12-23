@@ -190,6 +190,30 @@ def _first_lone_surrogate(value):
     return None
 
 
+def _extract_event_session_identity(msg, current_sid=None):
+    """Return (raw_session_id_or_None, problem_or_None) for an event dict."""
+    if not isinstance(msg, dict):
+        return None, None
+    values = []
+    for key in ("session_id", "sessionId"):
+        if key not in msg:
+            continue
+        v = msg.get(key)
+        if v is None or v == "":
+            continue
+        if not isinstance(v, str):
+            return None, f"事件 {key} 字段类型非法"
+        values.append(v)
+    if not values:
+        return None, None
+    if len(set(values)) > 1:
+        return None, "事件 session_id 与 sessionId 字段矛盾"
+    ev_sid = values[0]
+    if current_sid and ev_sid != current_sid:
+        return ev_sid, "事件 session_id 与当前会话不一致"
+    return ev_sid, None
+
+
 def sanitize_json_value(value):
     if isinstance(value, float):
         return value if math.isfinite(value) else None
@@ -1129,29 +1153,56 @@ def _inspect_jsonl_tail(path):
         fh = open(path, "rb")
     except FileNotFoundError:
         return {"exists": False, "size": 0, "needs_separator": False,
-                "tail_kind": "missing", "warning": None}
+                "tail_kind": "missing", "warning": None,
+                "newline_style": b"\n"}
     with fh:
         fh.seek(0, os.SEEK_END)
         size = fh.tell()
         if size == 0:
             return {"exists": True, "size": 0, "needs_separator": False,
-                    "tail_kind": "empty", "warning": None}
-        fh.seek(-1, os.SEEK_END)
-        if fh.read(1) == b"\n":
+                    "tail_kind": "empty", "warning": None,
+                    "newline_style": b"\n"}
+        fh.seek(max(0, size - 2))
+        last2 = fh.read(2)
+        if last2.endswith(b"\n"):
+            style = b"\r\n" if len(last2) >= 2 and last2[-2:] == b"\r\n" else b"\n"
             return {"exists": True, "size": size, "needs_separator": False,
-                    "tail_kind": "newline", "warning": None}
+                    "tail_kind": "newline", "warning": None,
+                    "newline_style": style}
+        if last2.endswith(b"\r"):
+            return {"exists": True, "size": size, "needs_separator": False,
+                    "tail_kind": "newline", "warning": None,
+                    "newline_style": b"\r"}
         pos = size
         tail = b""
+        style = b"\n"
+        found_sep = False
         while pos > 0:
             start = max(0, pos - 4096)
             fh.seek(start)
             data = fh.read(pos - start)
-            idx = data.rfind(b"\n")
+            idx_n = data.rfind(b"\n")
+            idx_r = data.rfind(b"\r")
+            idx = max(idx_n, idx_r)
             if idx != -1:
                 tail = data[idx + 1:] + tail
+                if data[idx:idx + 1] == b"\n":
+                    if idx > 0 and data[idx - 1:idx] == b"\r":
+                        style = b"\r\n"
+                    elif start + idx > 0:
+                        fh.seek(start + idx - 1)
+                        prev = fh.read(1)
+                        style = b"\r\n" if prev == b"\r" else b"\n"
+                    else:
+                        style = b"\n"
+                else:
+                    style = b"\r"
+                found_sep = True
                 break
             tail = data + tail
             pos = start
+        if not found_sep:
+            style = b"\n"
         valid = False
         try:
             text = tail.decode("utf-8")
@@ -1164,6 +1215,7 @@ def _inspect_jsonl_tail(path):
             return {
                 "exists": True, "size": size, "needs_separator": True,
                 "tail_kind": "valid_no_newline",
+                "newline_style": style,
                 "warning": _sanitize_text(
                     f"{path}: existing final JSONL record lacks trailing newline; "
                     f"inserted a newline separator before appending"),
@@ -1171,12 +1223,12 @@ def _inspect_jsonl_tail(path):
         return {
             "exists": True, "size": size, "needs_separator": True,
             "tail_kind": "truncated_no_newline",
+            "newline_style": style,
             "warning": _sanitize_text(
                 f"{path}: existing final JSONL line is truncated, incomplete, or invalid "
                 f"and lacks trailing newline; preserved it as a separate line and inserted "
                 f"a newline separator before appending"),
         }
-
 
 def _write_all(fd, data):
     view = memoryview(data)
@@ -1197,7 +1249,8 @@ def append_call_record(cfg, rec):
             _rotate_calls_index_unlocked(cfg)
             idx = STATE_DIR / "calls.jsonl"
             tail = _inspect_jsonl_tail(idx)
-            prefix = b"\n" if tail.get("needs_separator") else b""
+            style = tail.get("newline_style") or b"\n"
+            prefix = style if tail.get("needs_separator") else b""
             if tail.get("warning"):
                 warnings.append(tail["warning"])
                 if isinstance(rec.get("audit_warnings"), list):
@@ -1205,7 +1258,7 @@ def append_call_record(cfg, rec):
                 else:
                     rec["audit_warnings"] = [tail["warning"]]
                 rec["audit_ok"] = False
-            data = prefix + (dumps_json(rec, ensure_ascii=False) + "\n").encode("utf-8")
+            data = prefix + dumps_json(rec, ensure_ascii=False).encode("utf-8") + style
             fd = os.open(str(idx), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 _write_all(fd, data)
@@ -1381,19 +1434,66 @@ def session_meta_path(sid):
     return STATE_DIR / "sessions" / f"{sid}.json"
 
 
-def load_session_meta(sid):
+def inspect_session_meta(sid):
+    """Return (meta_or_None, problem_or_None, exists_bool) with identity checks."""
     p = session_meta_path(sid)
-    if not p.is_file() or p.is_symlink():
-        return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        st = os.lstat(str(p))
+    except FileNotFoundError:
+        return None, None, False
+    except OSError as e:
+        return None, _sanitize_text(f"cannot stat session metadata {p}: {e}"), True
+    if stat.S_ISLNK(st.st_mode):
+        return None, _sanitize_text(f"refusing symlinked session metadata: {p}"), True
+    if not stat.S_ISREG(st.st_mode):
+        return None, _sanitize_text(f"session metadata is not a regular file: {p}"), True
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        return None, _sanitize_text(
+            f"session metadata {p} is not valid UTF-8: {e.reason} at byte {e.start}"), True
+    except OSError as e:
+        return None, _sanitize_text(f"cannot read session metadata {p}: {e}"), True
+    try:
+        data = json.loads(raw)
     except Exception:
-        return None
+        return None, _sanitize_text(f"session metadata {p} is not valid JSON"), True
     if _first_lone_surrogate(data) is not None:
-        return None
-    if isinstance(data, dict) and isinstance(data.get("original_cwd"), str):
-        return data
-    return None
+        return None, _sanitize_text(f"session metadata {p} contains invalid Unicode"), True
+    if not isinstance(data, dict):
+        return None, _sanitize_text(f"session metadata {p} is not a JSON object"), True
+    if "session_id" in data:
+        msid = data.get("session_id")
+        if not isinstance(msid, str) or not msid:
+            return None, _sanitize_text(
+                f"session metadata {p} has invalid session_id field"), True
+        if msid != sid:
+            return None, _sanitize_text(
+                f"session metadata {p} session_id contradicts requested session"), True
+    if not isinstance(data.get("original_cwd"), str) or not data.get("original_cwd"):
+        return None, _sanitize_text(
+            f"session metadata {p} has invalid or missing original_cwd"), True
+    return data, None, True
+
+
+def load_session_meta(sid, diagnostics=None):
+    data, problem, _exists = inspect_session_meta(sid)
+    if problem and diagnostics is not None:
+        diagnostics.append({
+            "file": _sanitize_text(str(session_meta_path(sid))),
+            "line": 1,
+            "kind": "session_meta_invalid",
+            "error": "SessionMetaInvalid",
+            "message": _sanitize_text(problem),
+        })
+    return data
+
+
+def require_valid_session_meta(sid):
+    data, problem, exists = inspect_session_meta(sid)
+    if exists and problem:
+        raise WorkerError("AUDIT_ERROR", problem)
+    return data
 
 
 def save_session_meta(sid, original_cwd, model=None, call_id=None, add_dirs=None):
@@ -1406,7 +1506,12 @@ def save_session_meta(sid, original_cwd, model=None, call_id=None, add_dirs=None
         os.chmod(d, 0o700)
     except OSError:
         pass
-    existing = load_session_meta(sid) or {}
+    existing, meta_problem, meta_exists = inspect_session_meta(sid)
+    if meta_exists and meta_problem:
+        raise WorkerError(
+            "AUDIT_ERROR",
+            f"refusing to overwrite invalid session metadata: {meta_problem}")
+    existing = existing or {}
     created = existing.get("created") or iso_now()
     call_ids = list(existing.get("call_ids") or [])
     if call_id and call_id not in call_ids:
@@ -1443,10 +1548,17 @@ def first_cwd_from_events(sid):
         return None
     diags = []
     found = None
-    for _lineno, msg in iter_jsonl_records(p, diags):
+    for lineno, msg in iter_jsonl_records(p, diags):
         if msg.get("type") == "system" and msg.get("subtype") == "init":
-            ev_sid = msg.get("session_id") or msg.get("sessionId")
-            if isinstance(ev_sid, str) and ev_sid and ev_sid != sid:
+            _ev_sid, sid_problem = _extract_event_session_identity(msg, sid)
+            if sid_problem:
+                diags.append({
+                    "file": _sanitize_text(str(p)),
+                    "line": lineno,
+                    "kind": "session_mismatch",
+                    "error": "SessionMismatch",
+                    "message": _sanitize_text(f"{p} line {lineno}: {sid_problem}"),
+                })
                 continue
             cwd = msg.get("cwd")
             found = cwd if isinstance(cwd, str) and cwd else None
@@ -1467,7 +1579,9 @@ def cwd_from_calls(sid):
 
 
 def resolve_session_cwd(sid):
-    meta = load_session_meta(sid)
+    meta, problem, _exists = inspect_session_meta(sid)
+    if problem:
+        raise WorkerError("AUDIT_ERROR", problem)
     if meta and meta.get("original_cwd"):
         return meta["original_cwd"], "session_meta"
     cwd = first_cwd_from_events(sid)
@@ -1577,6 +1691,7 @@ class EventWriter:
         self.call_id = call_id
         self.last_error = None
         self.boundary_warnings = []
+        self.line_ending = "\n"
         if sid:
             self._open(sid)
 
@@ -1587,13 +1702,15 @@ class EventWriter:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 locked = True
-            except OSError:
-                pass
+            except OSError as e:
+                raise OSError(f"cannot lock events file {self.path}: {e}") from e
             tail = _inspect_jsonl_tail(self.path)
+            style_b = tail.get("newline_style") or b"\n"
+            self.line_ending = style_b.decode("ascii")
             if tail.get("warning"):
                 self.boundary_warnings.append(tail["warning"])
             if tail.get("needs_separator"):
-                _write_all(fd, b"\n")
+                _write_all(fd, style_b)
         finally:
             if locked:
                 try:
@@ -1633,7 +1750,8 @@ class EventWriter:
         if self.fh is None or self.stopped or self.truncated:
             return False
         line = _sanitize_text(line)
-        b = len(line.encode("utf-8")) + 1
+        ending = self.line_ending
+        b = len(line.encode("utf-8")) + len(ending.encode("ascii"))
         if self.size + b > self.cap:
             self.stopped = True
             self.truncated = True
@@ -1641,7 +1759,7 @@ class EventWriter:
                 "type": "event_log_truncated",
                 "cap_bytes": int(self.cap),
                 "call_id": self.call_id,
-            }, ensure_ascii=False) + "\n"
+            }, ensure_ascii=False) + ending
             try:
                 self.fh.write(marker)
                 self.fh.flush()
@@ -1650,7 +1768,7 @@ class EventWriter:
                 self.last_error = str(e)
             return False
         try:
-            self.fh.write(line + "\n")
+            self.fh.write(line + ending)
             self.fh.flush()
             self.size += b
             return True
@@ -1975,9 +2093,11 @@ def out_payload_exit(error_code):
 
 
 def do_call(args, cfg, task, resume_sid=None):
+    resume_meta = None
     if resume_sid is not None:
         if not isinstance(resume_sid, str) or not SID_ARG_RE.fullmatch(resume_sid) or ".." in resume_sid:
             raise WorkerError("INVALID_SESSION", f"invalid session id: {resume_sid!r}")
+        resume_meta = require_valid_session_meta(resume_sid)
 
     explicit_cwd = getattr(args, "cwd", None)
     if resume_sid:
@@ -2007,7 +2127,7 @@ def do_call(args, cfg, task, resume_sid=None):
     elif clear_add_dirs:
         stored_add_dirs = []
     elif resume_sid:
-        meta = load_session_meta(resume_sid) or {}
+        meta = resume_meta or {}
         saved_add_dirs = meta.get("add_dirs")
         if saved_add_dirs is None:
             saved_add_dirs = []
