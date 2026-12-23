@@ -712,6 +712,68 @@ class TestCallIntegration(Base):
         self.assertEqual(self.parse(r)["error_code"], "AUDIT_ERROR")
         self.assertEqual(len(self.fake_entries()), before)
 
+    def test_dry_run_no_side_effects(self):
+        real_b = os.path.realpath(str(self.dirB))
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA),
+                         "--add-dir", str(self.dirB), "ECHO:x"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.parse(r)
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["dry_run"])
+        self.assertFalse(d["is_error"])
+        self.assertEqual(d["cwd"], str(self.dirA))
+        self.assertEqual(d["add_dirs"], [real_b])
+        self.assertIsNone(d["session_id"])
+        self.assertIsNone(d["call_id"])
+        self.assertTrue(d["would_run"]["readonly"])
+        self.assertEqual(d["would_run"]["add_dirs"], [real_b])
+        self.assertEqual(self.fake_entries(), [])
+        self.assertFalse(self.state.exists())
+        for args, code in (
+            (["run", "--dry-run", "--cwd", str(self.outside), "x"], "CWD_NOT_ALLOWED"),
+            (["run", "--dry-run", "--cwd", str(self.dirA), "--add-dir", str(self.outside), "x"], "CWD_NOT_ALLOWED"),
+            (["run", "--dry-run", "--write", "--cwd", str(self.dirA), "x"], "WRITE_DISABLED"),
+        ):
+            r = self.run_cw(args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertEqual(self.parse(r)["error_code"], code)
+        self.assertEqual(self.fake_entries(), [])
+
+    def test_clear_add_dirs_and_combine(self):
+        dirc = self.root / "c"
+        dirc.mkdir()
+        real_c = os.path.realpath(str(dirc))
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB), "ECHO:one"]))
+        sid = d1["session_id"]
+        d2 = self.parse(self.run_cw(["resume", sid, "--clear-add-dirs", "ECHO:two"]))
+        self.assertTrue(d2["ok"], d2)
+        self.assertEqual(d2["add_dirs"], [])
+        self.assertEqual(self.fake_entries()[-1]["add_dirs"], [])
+        meta_path = self.state / "sessions" / f"{sid}.json"
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [])
+        d3 = self.parse(self.run_cw(["resume", sid, "ECHO:three"]))
+        self.assertEqual(d3["add_dirs"], [])
+        before = len(self.fake_entries())
+        r = self.run_cw(["resume", sid, "--clear-add-dirs", "--add-dir", str(dirc), "x"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.parse(r)["error_code"], "INVALID_ARGS")
+        self.assertEqual(len(self.fake_entries()), before)
+        d4 = self.parse(self.run_cw(["resume", sid, "--add-dir", str(dirc), "ECHO:four"]))
+        self.assertEqual(d4["add_dirs"], [real_c])
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_c])
+
+    def test_list_single_line_and_show_add_dirs(self):
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB), "line1\nline2"]))
+        self.assertTrue(d1["ok"], d1)
+        self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:two"]))
+        lines = self.run_cw(["list", "--limit", "10"]).stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("\n" not in x for x in lines))
+        self.assertIn("line1 line2", lines[0])
+        st = self.run_cw(["show", d1["session_id"], "--text"]).stdout
+        self.assertIn("add_dirs=", st)
+        self.assertIn(os.path.realpath(str(self.dirB)), st)
+
     def test_slow_tool_not_stalled(self):
         r = self.run_cw(["run", "--cwd", str(self.dirA), "--stall-timeout", "0.5",
                          "--timeout", "10", "MODE_SLOW_TOOL:1.2"])

@@ -29,7 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
@@ -1466,6 +1466,7 @@ def make_payload(**over):
         "exit_code": None,
         "audit_ok": True,
         "audit_error": None,
+        "dry_run": False,
     }
     base.update(over)
     return base
@@ -1523,14 +1524,10 @@ def out_payload_exit(error_code):
 
 
 def do_call(args, cfg, task, resume_sid=None):
-    ensure_dirs()
-    harden_state_tree()
-
     if resume_sid is not None:
         if not isinstance(resume_sid, str) or not SID_ARG_RE.fullmatch(resume_sid) or ".." in resume_sid:
             raise WorkerError("INVALID_SESSION", f"invalid session id: {resume_sid!r}")
 
-    call_id = uuid.uuid4().hex[:16]
     explicit_cwd = getattr(args, "cwd", None)
     if resume_sid:
         if explicit_cwd:
@@ -1551,8 +1548,13 @@ def do_call(args, cfg, task, resume_sid=None):
         original_cwd = cwd
 
     explicit_add_dirs = getattr(args, "add_dirs", None) or []
+    clear_add_dirs = bool(getattr(args, "clear_add_dirs", False))
+    if explicit_add_dirs and clear_add_dirs:
+        raise WorkerError("INVALID_ARGS", "--clear-add-dirs cannot be combined with --add-dir")
     if explicit_add_dirs:
         add_dirs = validate_add_dirs(explicit_add_dirs, cwd, cfg)
+    elif clear_add_dirs:
+        add_dirs = []
     elif resume_sid:
         meta = load_session_meta(resume_sid) or {}
         saved_add_dirs = meta.get("add_dirs")
@@ -1584,6 +1586,36 @@ def do_call(args, cfg, task, resume_sid=None):
     total_timeout = float(getattr(args, "timeout", None) or cfg.get("total_timeout_s", 900))
     stall_timeout = float(getattr(args, "stall_timeout", None) or cfg.get("stall_timeout_s", 180))
     caller = str(getattr(args, "caller", None) or os.environ.get("CLAUDE_WORKER_CALLER") or "unknown")
+
+    if bool(getattr(args, "dry_run", False)):
+        if os.path.islink(str(STATE_DIR)):
+            raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {STATE_DIR}")
+        state_exists = STATE_DIR.exists()
+        state_problems = check_state_permissions() if state_exists else []
+        payload = make_payload(
+            ok=True, is_error=False, result="", error=None, error_code=None,
+            session_id=resume_sid, call_id=None, cwd=cwd, original_cwd=original_cwd,
+            add_dirs=add_dirs, resumed=bool(resume_sid), resume_of=resume_sid,
+            model=model, duration_s=0, queue_duration_s=0, exit_code=0,
+            audit_ok=True, audit_error=None,
+        )
+        payload["dry_run"] = True
+        payload["would_run"] = {
+            "binary": binary, "cwd": cwd, "add_dirs": add_dirs,
+            "readonly": readonly, "resumed": bool(resume_sid), "resume_of": resume_sid,
+            "model": model, "effort": effort, "budget_usd": budget,
+            "total_timeout_s": total_timeout, "stall_timeout_s": stall_timeout,
+        }
+        payload["state"] = {
+            "path": str(STATE_DIR), "exists": state_exists,
+            "permission_problems": state_problems[:5],
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    ensure_dirs()
+    harden_state_tree()
+    call_id = uuid.uuid4().hex[:16]
 
     old_handlers = {}
 
@@ -2113,6 +2145,7 @@ def cmd_show(args, cfg):
     for i, rec in enumerate(calls):
         print(f"-- 调用 {i + 1}: {rec.get('ts', '?')} call_id={rec.get('call_id', '-')} "
               f"caller={rec.get('caller', '?')} cwd={rec.get('cwd', '?')} "
+              f"add_dirs={rec.get('add_dirs') or []} "
               f"status={'成功' if rec.get('ok') else '失败'} "
               f"duration={rec.get('duration_s', '?')}s "
               f"resume_of={rec.get('resume_of') or '-'}")
@@ -2154,8 +2187,9 @@ def cmd_list(args, cfg):
             print(f"  任务: {r.get('task', '')}")
         else:
             sid_short = str(r.get("session_id") or "-")[:8]
+            task_line = " ".join(str(r.get("task", "")).split())
             print(f"{r.get('ts', '?')}  {status}  {sid_short}  "
-                  f"{r.get('duration_s', '?')}s  {r.get('caller', '?')}  {str(r.get('task', ''))[:80]}")
+                  f"{r.get('duration_s', '?')}s  {r.get('caller', '?')}  {task_line[:80]}")
     return 0
 
 
@@ -2410,6 +2444,10 @@ def add_common_call_args(p):
     p.add_argument("--add-dir", dest="add_dirs", action="append", default=[],
                    metavar="DIR",
                    help="additional readable directory (repeatable; validated against allowed_roots)")
+    p.add_argument("--clear-add-dirs", dest="clear_add_dirs", action="store_true",
+                   help="clear inherited add_dirs when resuming (cannot combine with --add-dir)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="validate inputs and print the execution plan without starting a worker")
     p.add_argument("--write", action="store_true")
     p.add_argument("--model", default=None)
     p.add_argument("--effort", default=None)
