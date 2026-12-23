@@ -1,5 +1,66 @@
 # Changelog
 
+## v1.4.0 — 2026-12-24
+- General research collaboration (read-only default preserved): expanded SKILL triggers and
+  `agents/openai.yaml` metadata to cover local literature comparison, theory derivation,
+  dimensional analysis, research code review, data quality, experimental design, paper
+  review, competing hypotheses, project organization and continuous monitoring (CFD is a
+  domain example); added on-demand `references/research-workflows.md` and
+  `references/cfd-monitoring.md`, deployed to both skill copies and checked by `doctor`
+  (availability, identity, relative reference coverage); installer also copies README and
+  PRIVACY next to config without touching existing `config.toml`. SKILL documents research
+  quality/permission review table, fact/inference/hypothesis/unknown separation, evidence
+  location rules, no-fabrication rule, independent investigation/counterexample/prediction
+  encouragement, pure-theory directory-template exemption, and explicitly removes fixed
+  delegation ratios, worker counts, uniform report lengths and savings claims. Default stays
+  read-only; drafts delivered in answers; write/web/isolated-compute permissions only
+  proposed for later authorization; implemented / host-dependent / unverified capabilities
+  are distinguished explicitly.
+- Monitor/audit reliability fixes (v1.3.0 acceptance findings, P0-1..P0-6, P1-1..P1-3, P2-1):
+  - P0-1 bounded drain before end/pid-exit/stop/signal finalization (rounds/bytes/seconds
+    limits), unterminated-tail flush, per-source/per-generation End state, `content_after_end`
+    invalidation, `fatal_after_end` failure, `drain_incomplete` failed status and
+    `abnormal_exit` after backlog drain; single-source End does not end active multi-source
+    monitors.
+  - P0-2 same-inode in-place truncation/rewrite detection via 128-byte continuity window,
+    new generation + archived old metrics; documented limitation when rewritten prefix
+    window bytes are unchanged.
+  - P0-3 rule lifecycle: rules JSON top-level `version`, status/error/sha256/mtime/generation
+    and requirements tracked; missing/invalid/denied/unreadable/changed/restored handled
+    explicitly, stale rule metrics archived, superseded rule anomalies marked, monitoring
+    unknown while invalid, and current-generation re-observation required after recovery.
+  - P0-4 all regex matches per line checked with rank/unit extraction (named groups or
+    prefixes), per-unit stats/anomalies (value, extrema, counts, column/match index, recovery
+    isolated per source/generation/rule generation/unit).
+  - P0-5 suspicious JSONL boundaries (invalid UTF-8, truncation, corrupt rows, duplicate
+    identity-key init-like rows) interrupt init call_id inheritance; unassigned results never
+    attributed to earlier calls; ambiguous equal-length legacy segments yield `uncertain`,
+    `verified=false` and preserve all `unassigned_results` (unique mapping positive control
+    retained); tightened tests updated accordingly.
+  - P0-6 current authorization revalidated on start/update/resume/recover and every daemon
+    loop (cwd/logs/rules, realpath/symlink/deny checks); revoked paths no longer read,
+    denial reasons recorded (`authorization_denied`/`recovery_denied`/`resume_denied`,
+    state/report), restored paths resume from offset; denied cwd rejected.
+  - P1-1 model-analysis scheduler with grid-based due advancement, at most one analysis per
+    due time (no backlog bursts), max-request/budget skipping recorded (`model_skipped`),
+    timeout/missing-binary `model_errors` isolated from monitoring; verified with controlled
+    clock and isolated processes.
+  - P1-2 pause + old-log rotation: locate old inode (including repeated renames), drain
+    complete and unterminated tail with old `evidence_path`; unavailable/partial tails
+    explicitly recorded with recoverability/credibility, unknown severity and no absolute
+    no-data-loss promise (README/docs revised).
+  - P1-3 per-source/per-generation isolation of time, metrics, anomalies, recovery and End
+    states; no false time rollback, no stale-value filling after rotation, single-source End
+    does not finalize active sources.
+  - P2-1 physical-line JSON scanner for multi-line session meta handling nested objects/arrays,
+    escapes/`\u`, whitespace, LF/CRLF/CR and Unicode; unlocatable keys report `line unknown`.
+  - Unified report separation of monitor runtime status, data coverage, simulation state and
+    scientific judgment; unknown/incomplete never reported normal; historical severe
+    anomalies not masked by later gaps/normal values/recovery.
+- Tests: added regression coverage for all 10 findings and general research CLI contracts
+  (offline fake CLI only; no real model requests). Updated legacy equal-length ambiguity
+  assertion to stricter `uncertain` semantics with distinct-cwd positive control.
+
 ## v1.3.0 — 2026-12-24
 - Continuous simulation monitoring (`claude-worker monitor ...`, detached read-only daemon):
   - Commands: `start`, `status`, `report`, `ask`, `update`, `pause`, `resume`, `recover`,

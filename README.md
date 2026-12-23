@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.3.0**（2026-12-24：v1.2.8 身份/结果关联/诊断可靠性修复 + v1.3.0 持续仿真监测、报告与本地双向通信，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.4.0**（2026-12-24：通用科研协作扩展、按需参考文件，以及持续监测/审计的 10 项可靠性修复；保留 v1.3.0 持续监测与 v1.2.8 身份/关联可靠性能力，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -44,8 +44,11 @@ claude-worker（Python 3 标准库）
 ~/.config/claude-worker/config.toml   配置（600；从 config.example.toml 复制）
 ~/.config/claude-worker/sync.env      可选：本地代理等环境变量（不进 git）
 ~/.agents/skills/claude-worker/SKILL.md          Codex / Gemini 等读取（独立副本）
+~/.agents/skills/claude-worker/references/       按需参考文件（research-workflows.md、cfd-monitoring.md）
 ~/.agents/skills/claude-worker/agents/openai.yaml  Codex 界面元数据（可选）
 ~/.claude/skills/claude-worker/SKILL.md          Claude Code 读取（独立副本）
+~/.claude/skills/claude-worker/references/       按需参考文件（与上侧保持相同副本）
+~/.config/claude-worker/README.md / PRIVACY.md   部署文档副本
 ~/.local/state/claude-worker/          状态与审计（目录 700、文件 600）
   ├─ calls.jsonl                       调用索引（8 MiB 轮转）
   ├─ events/<session_id>.jsonl         原始 stream-json 事件流（单会话 50 MiB 封顶）
@@ -62,14 +65,14 @@ claude-worker（Python 3 标准库）
        └─ reports/                    完整证据保留；可回溯到原始日志路径:行号/字节偏移
 ```
 
-两份 `SKILL.md` 采用“独立副本 + 安装脚本同步”方案（方案 B）：由 `./install.sh` 从仓库正本覆盖安装，`doctor` 检查两份内容是否一致。
+两份 `SKILL.md` 及两侧 `references/` 参考文件采用“独立副本 + 安装脚本同步”方案（方案 B）：由 `./install.sh` 从仓库正本覆盖安装，`doctor` 检查两份 Skill 内容及参考文件是否齐全、一致且被 SKILL.md 引用。安装脚本同时把 README.md/PRIVACY.md 复制到 `~/.config/claude-worker/`（不覆盖已有 config.toml）。
 
 ## 3. 快速开始
 
 ```bash
 git clone https://github.com/Possessed6/claude-worker.git
 cd claude-worker
-./install.sh          # 安装脚本软链、复制两份 SKILL.md 与 openai.yaml、生成 config.toml
+./install.sh          # 安装脚本软链、复制两份 SKILL.md、references/、openai.yaml 与部署文档，生成 config.toml
 # 编辑 ~/.config/claude-worker/config.toml 的 allowed_roots（默认只有 ~）
 claude-worker doctor  # 自检（含一次最小真实探针）
 ```
@@ -118,7 +121,7 @@ claude-worker monitor stop case1 --wait 5 --json
 - **`show` 的任务-结果关联与统一身份校验**：当前会话、session meta、calls 记录、init 事件、result 事件统一校验 `session_id`（含 `sessionId` 别名，二者同时出现且矛盾则拒绝）和 call_id 矛盾。事件 `_claude_worker_call_id` 优先按 result 自身 call_id 匹配；若 init 事件带 call_id 而 result 缺少 call_id，则继承同一事件段 init 的 call_id（不按数组位置猜测）；init 与 result 的 call_id 矛盾、同一调用重复结果、event/call session_id 矛盾均拒绝关联并标为不确定，诊断指向对应物理行（events 行、calls.jsonl 行或 meta 文件）。历史 events 完全缺少 call_id 时，最低可靠证据为：session meta 存在且 `call_ids` 与 calls 索引顺序完全一致、init 事件边界数与调用数一致、每条结果同时具备匹配的 `result_chars`/`is_error`/`ok`/cwd，且 init/result/call 的 `session_id` 一致；任一字段缺失或不匹配、仅有单调用单结果但无 init 边界或无 meta.call_ids，均返回 `uncertain` 并保留 `unassigned_results`，不按数量/长度/cwd/session_id 猜测配对。`result` 事件缺少 `result` 属性或显式 `null`（非错误事件）仍视为无效结果（不伪造字符串 `"null"`），正常字符串结果和合法错误事件（`is_error:true`，无文本时显示错误事件占位）区分处理，并记录在 `invalid_results` / `diagnostics`。`show --json` 保留 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results` 原有字段，并增加 `call_results`、`unassigned_results`、可选 `invalid_results` 及（有诊断时）`diagnostics`；`call_results`/`unassigned_results` 带 `association_source`（`explicit_call_id` / `init_call_id_inherited` / `legacy_inferred` / `unverified`）和 `verified` 字段，区分显式 call_id、init 继承、历史证据推定及无法验证；`show --text` 单独展示未归属结果并注明归属不确定。同一调用无论显式 call_id 还是 init 继承，都先收集全部候选证据再决定归属；存在多个无法唯一确定候选结果（包括两个 init 段各自带同一 call_id 但结果缺少独立 call_id、或显式/继承结果冲突）时强制 `uncertain`，所有冲突结果保留在 `unassigned_results`，并在结果/init/calls 物理行给出完整冲突诊断；`forced_uncertain` 不会被已有 tentative assignment 覆盖，归属不依赖事件出现顺序。
 - **会话元数据与身份策略**：统一解析 `session_id`/`sessionId` 合法别名：两者同时非空必须一致；`null`/空串按历史缺失处理；非字符串为损坏；重复 JSON 身份键（`session_id`/`sessionId`/`call_id` 重复）拒绝并给出物理行。`sessions/<sid>.json` 必须为普通文件、有效 UTF-8 JSON，身份字段若存在必须等于请求的 `<sid>`，`original_cwd` 必须是绝对路径（拒绝相对路径/NUL）；`calls.jsonl` 中身份矛盾记录不参与 `show` 匹配，也不用于历史 cwd 恢复。身份矛盾/损坏/symlink/重复键元数据在 `resume`/`run --resume` 时明确返回 `AUDIT_ERROR`（退出码 2），不启动子进程、不使用其中的错误 cwd/add_dirs、不创建/重写元数据；`save_session_meta` 拒绝覆盖矛盾/无效元数据；`show` 不展示矛盾元数据，报告 `session_meta_invalid` 诊断（多行 JSON 定位到实际字段物理行；无法确定行号时明确写 `line unknown`，不伪造第 1 行）并将结果关联标为不确定；跨文件身份冲突诊断包含相关 events/init/calls 物理行。
 - **损坏 JSONL 诊断**：损坏、截断、非法 UTF-8、孤立代理码或非对象记录会被单独跳过，其他合法记录继续可用；stderr 输出 `audit warning`，JSON 模式额外在 `diagnostics` 字段给出文件路径、物理行号和异常类型，不回显损坏行内容；`list`/`show` 的 stdout 仍保持单个合法 UTF-8 JSON。
-- **`doctor` 行为**：合法配置下不带 `--no-probe` 时包含一次最小真实模型探针；`--no-probe` 只执行离线检查，不发起模型请求。配置存在但解析/校验失败（包括非 UTF-8 配置文件）时：`config` 为 `FAIL`、`overall=FAIL`、退出码 1，`probe` 显示 `skipped: invalid config`，不执行任何 Claude CLI 子进程（含 `--version`/`--help`/探针），也不创建、修改或收紧状态目录；Python、Skill 格式/一致性、Codex 元数据等独立检查仍会执行。`allowed_roots` 中任一路径不存在或不是目录（普通文件/失效路径）时：`allowed_roots` 为 `FAIL`、`overall=FAIL`，`state_permissions` 跳过（无状态写入），`probe` 显示 `skipped: invalid allowed_roots`，不启动任何探针（离线 `--version`/`--help` 检查仍可执行）。配置文件不存在时按内置默认配置继续（`config` 检查注明 `not found; using defaults`，默认根 `~` 存在时正常执行探针）。
+- **`doctor` 行为**：合法配置下不带 `--no-probe` 时包含一次最小真实模型探针；`--no-probe` 只执行离线检查，不发起模型请求。配置存在但解析/校验失败（包括非 UTF-8 配置文件）时：`config` 为 `FAIL`、`overall=FAIL`、退出码 1，`probe` 显示 `skipped: invalid config`，不执行任何 Claude CLI 子进程（含 `--version`/`--help`/探针），也不创建、修改或收紧状态目录；Python、Skill 格式/一致性、两侧参考文件一致性与引用、Codex 元数据等独立检查仍会执行。`allowed_roots` 中任一路径不存在或不是目录（普通文件/失效路径）时：`allowed_roots` 为 `FAIL`、`overall=FAIL`，`state_permissions` 跳过（无状态写入），`probe` 显示 `skipped: invalid allowed_roots`，不启动任何探针（离线 `--version`/`--help` 检查仍可执行）。配置文件不存在时按内置默认配置继续（`config` 检查注明 `not found; using defaults`，默认根 `~` 存在时正常执行探针）。
 - **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
 
 返回 JSON（成功与失败结构一致，缺失值为 `null`）：
@@ -190,7 +193,7 @@ claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration/mhr_cases/4.2Ma_con
 
 任务说明里要写清**目录结构和范围**（几行即可，不要贴完整递归目录树）：`--cwd` / `--add-dir` 各自的角色与关键子目录、唯一权威路径、需要忽略的副本/编译产物/其他算例。例如：`--cwd` 是本任务算例（`0/`、`constant/`、`system/`）；`--add-dir` 是求解器源码（只看 `src/` 与 `applications/solvers/hy2Foam/`，`platforms/` 编译产物不看）；权威来源为某路径；存在同名旧副本/归档时列出并忽略；只允许在以上目录内查询。若主 Agent 自己不确定结构，先自己做一次廉价只读查看（`ls` / `find -maxdepth 2` / 小范围 Glob）再派任务；并要求 Worker 报告实际使用的路径、发现与说明不符或存在多个候选时明确指出。续聊切换算例/目录时要显式传 `--cwd` / `--add-dir`。
 
-任务说明还应写清：要回答的问题与交付/验收口径、项目术语与已知约束、具体锚点（文件/符号/日志关键词或时间范围）、歧义时报告缺口和假设而不扩大搜索或猜测。大文件先 `Grep` 定位再读局部；同一主题用 `resume` 复用上下文，不同主题/算例开新会话。Worker 不能再派 Worker，也不能运行/编译/联网。完整可复用的任务模板、委派决策表、汇报篇幅档位（简报/标准/深入）与科研并行分工示例见 `SKILL.md`。
+任务说明还应写清：要回答的问题与交付/验收口径、项目术语与已知约束、具体锚点（文件/符号/日志关键词或时间范围）、歧义时报告缺口和假设而不扩大搜索或猜测。大文件先 `Grep` 定位再读局部；同一主题用 `resume` 复用上下文，不同主题/算例开新会话。Worker 不能再派 Worker，也不能运行/编译/联网。完整可复用的任务模板、科研质量与权限分级、独立判断/事实-推断-假设-未知规则、各工作流检查表见 `SKILL.md` 与 `references/research-workflows.md`；不设统一报告长度或固定人数。
 
 ## 7. 续聊
 
@@ -212,7 +215,17 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 - 不同独立会话可并行；同会话续聊互斥；并发写入 `calls.jsonl` 有文件锁与原子追加；清理策略不会删除正在运行的会话数据。
 - `doctor` 可确认当前并发配置；`list --json` 可查每次 `call_id`、耗时、排队时间。
 
-## 9. 持续仿真监测（monitor，v1.3.0）
+## 8.1 通用科研协作（v1.4.0）
+
+`claude-worker` 不只面向 CFD：默认只读 Worker 可用于本地文献比较、理论推导、量纲检查、科研代码静态审查、数据质量审查、实验设计、论文审稿、竞争性假设、项目整理及持续监测（CFD/OpenFOAM/hy2Foam 只是领域示例）。命令仍复用 `run` / `resume` / `show` / `list` / `monitor`：
+
+- 任务说明可以鼓励独立调查、推导、批判性复核、反例/遗漏变量/可检验预测；独立复核任务可不提供主 Agent 的倾向。纯理论/量纲任务免填无关目录结构模板，但 CLI 仍须使用 `allowed_roots` 内的合法 `--cwd` 并注明无需检查该目录。
+- 详细工作流模板（每种任务应要求的证据、检查项与输出结构）在按需加载的 `references/research-workflows.md`；监测专项细节在 `references/cfd-monitoring.md`。参考文件随安装部署到两侧 Skill 目录，`doctor` 校验一致性。
+- 科研质量与权限分级（低影响抽查样本；中影响检查关键来源/异常/反例/未覆盖；高影响直接检查原始材料并独立验证决定性步骤；极高影响全面复核）写在 `SKILL.md`；最终科研判断由主 Agent/Codex 综合证据完成，多个模型一致不替代验证。报告必须区分事实、推断、假设与未知，按源码版本:行号、论文页码/章节/公式、数据字段/样本/单位定位证据；严禁伪造引用、数据、执行结果或覆盖范围。
+- 不设委派比例、固定 Worker 人数、统一报告长度或节省指标；不把开发验收限制写成所有科研工作的永久限制。默认只读与最小权限保持不变：写作草稿可在回答中交付；新增文件写入、联网检索、隔离计算权限当前不在生产启用，只能由主 Agent 另行提出方案等待授权。能力说明区分已实现、需宿主配合（如主动唤醒 Codex/外部通知/系统服务）和尚未验证（真实模型科研推理质量等）。
+- 本节及 `SKILL.md` 的通用工作流只验证 CLI 编排、证据传递与报告契约（离线 fake CLI）；fake CLI 不能证明真实模型的科研推理、数学推导或审稿质量，真实质量需用户授权下在线评估。
+
+## 9. 持续仿真监测（monitor，v1.4.0）
 
 `monitor` 是独立于普通 `run/resume` 的只读持续监测模式：默认只做确定性日志解析，不调用模型；监测进程以新会话后台运行，不依赖调用方进程存活。所有监测状态写入 `~/.local/state/claude-worker/monitors/<id>/`（700/600），不修改生产配置、crontab、已有 `calls/events` 审计状态，也不会修改/启动/停止/终止求解器或算例。
 
@@ -248,8 +261,8 @@ claude-worker monitor recover --all --json
 ```
 
 - 默认间隔：检查间隔 `120 s`（1–5 分钟建议区间内），正常阶段汇报间隔 `900 s`（15–30 分钟建议区间内），控制轮询 `1 s`。停止条件明确记录在 `spec.json`/报告 `stop_conditions`：`--duration-s`、`--max-checks`、`--end-pattern`（默认 OpenFOAM  `^\s*End\s*$`，可重复覆盖）、`--pid`（只读 `/proc/<pid>/stat` 检查，绝不发信号）、`--stop-on-status`、`--stop-on-fatal`、手动 `stop`。`--max-model-requests`/`--budget` 限制可选模型分析，不限制确定性监测。
-- `start` 是幂等的单实例：同一 id 已存在（运行中、暂停、中断或已结束）会返回 `MONITOR_EXISTS`，不会启动第二个 daemon；daemon 持有 `daemon.lock` flock。`stop` 只向已验证 cmdline 属于该 monitor 的 daemon 发控制请求（`--force` 也只发 SIGTERM，绝不碰仿真 pid）；停止后写最终报告并释放锁。
-- `pause` 暂停读取但 daemon 继续存活并可响应 `ask/update/resume/stop`；`resume` 从保存的字节偏移继续，暂停期间新写入日志会补齐，不丢数据；暂停/恢复写入 `coverage.gaps`。`update` 可在线修改间隔、停止条件、增加/移除日志、规则、pid 等并写 `update_applied` 事件。
+- `start` 是幂等的单实例：同一 id 已存在（运行中、暂停、中断或已结束）会返回 `MONITOR_EXISTS`，不会启动第二个 daemon；daemon 持有 `daemon.lock` flock。`start/update/resume/recover` 与运行中的 daemon 都会按**当前**配置重新校验 cwd、日志与规则授权；配置收紧/新增 deny 后立即停止读取未授权路径并写 `authorization_denied`/拒绝原因，恢复授权后写 `authorization_restored` 并从保存 offset 继续；被禁止的 cwd 会被拒绝。`stop` 只向已验证 cmdline 属于该 monitor 的 daemon 发控制请求（`--force` 也只发 SIGTERM，绝不碰仿真 pid）；停止后写最终报告并释放锁。
+- `pause` 暂停读取但 daemon 继续存活并可响应 `ask/update/resume/stop`；`resume` 从保存的字节偏移继续，暂停期间新写入日志会尽量补齐并写 `coverage.gaps`。若旧日志被 rename 轮转，监测器会按 dev/inode 在源目录中定位旧文件并尽量读完其完整行与无换行尾行（连续轮转也尝试）；旧文件被移出/删除/不可读时明确记录 `rotated_tail_unavailable`/`rotated_tail_incomplete`、覆盖可信度降级与 `unknown` 严重度，**不提供“绝不丢数据”的绝对保证**。`update` 可在线修改间隔、停止条件、增加/移除日志、规则、pid 等并写 `update_applied` 事件。
 - `recover`/`resume` 用于 daemon 被 kill、宿主关闭/重启后的恢复：状态和 offset/partial 已持久化，恢复后从上次位置继续（不会重复统计已读行），并写 `monitor_interrupted` gap 与 recovery 报告。**未安装 systemd/cron 自动拉起**（不修改用户 crontab）；宿主重启后需在下次 Codex/Claude 开始时执行 `monitor list` 查看 interrupted，再 `monitor recover --all`。
 
 ### 9.2 主动汇报、双向通信与能力边界（务必如实理解）
@@ -383,14 +396,14 @@ claude-worker monitor recover --all --json
 
 ## 16. 版本升级及回滚
 
-- 升级前先备份现有 `claude-worker`、`config.toml`、两份 `SKILL.md`（例如备份到 `~/.local/state/claude-worker/backups/pre-<版本>-<日期>/`，目录 700、文件 600）。
-- 升级步骤：`git pull`（或同步仓库）→ `./install.sh` → `claude-worker doctor` → 跑一次最小只读调用。`doctor --json` 用于自动化验收。
-- 回滚：把备份文件拷回 `~/.local/bin/claude-worker`、`~/.config/claude-worker/config.toml`、两处 `SKILL.md`（或 `git checkout <旧提交>` 后重跑 `install.sh`），再执行 `claude-worker doctor`。审计记录/会话文件不会被升级删除。
+- 升级前先备份现有 `claude-worker`、`config.toml`、两份 `SKILL.md`、两侧 `references/` 与部署文档（例如备份到 `~/.local/state/claude-worker/backups/pre-<版本>-<日期>/`，目录 700、文件 600）。
+- 升级步骤：`git pull`（或同步仓库）→ `./install.sh` → `claude-worker doctor` → 跑一次最小只读调用。`install.sh` 会同步两份 `SKILL.md`、`references/*.md`、Codex 元数据与 `~/.config/claude-worker/{README,PRIVACY}.md`，不覆盖已有 `config.toml` 与生产审计/监测状态。`doctor --json` 用于自动化验收；`doctor --no-probe` 为离线检查（含两侧参考文件一致性/引用）。
+- 回滚：把备份文件拷回 `~/.local/bin/claude-worker`、`~/.config/claude-worker/config.toml`、两处 `SKILL.md` 与 `references/`（或 `git checkout <旧提交>` 后重跑 `install.sh`），再执行 `claude-worker doctor`。审计记录/会话文件不会被升级删除。
 
 ## 17. 在 Codex / Claude Code 中调用 Skill
 
 - Claude Code：全局 skill 位于 `~/.claude/skills/claude-worker/SKILL.md`，会话启动时自动发现；可以自然语言触发（“用 claude-worker / 调用 Claude 作为子代理 / 让 DeepSeek 帮忙分析 / 委派给子代理”等），或输入 `/claude-worker` 显式加载。
-- Codex：读取 `~/.agents/skills/claude-worker/SKILL.md`（可选的 `agents/openai.yaml` 提供 `display_name`、`short_description`、`default_prompt` 界面元数据）；用 `/skills` 或 `$claude-worker` 显式调用，或按描述隐式触发（Codex 各版本行为略有差异）。是否在 VS Code 插件设置页显示独立条目由 Codex 扩展决定，这里无法保证；以 `$claude-worker` / `/skills` 入口为准。
+- Codex：读取 `~/.agents/skills/claude-worker/SKILL.md`（可选的 `agents/openai.yaml` 提供通用科研协作/持续监测的 `display_name`、`short_description`、`default_prompt` 界面元数据）；用 `/skills` 或 `$claude-worker` 显式调用，或按描述隐式触发（Codex 各版本行为略有差异）。详细模板和监测专项说明按需读取同目录下 `references/` 文件；是否在 VS Code 插件设置页显示独立条目由 Codex 扩展决定，这里无法保证；以 `$claude-worker` / `/skills` 入口为准。
 - 调用方需要能执行 `/home/mhr23/.local/bin/claude-worker`（或本机对应绝对路径）；若权限模式要求审批，首次需放行。
 
 ### 贴近科研场景的示例
@@ -419,6 +432,22 @@ claude-worker run --cwd /path/to/src --caller codex "只读分析能量方程实
 wait
 ```
 
+### 通用科研协作示例（v1.4.0）
+
+```bash
+# 6) 本地文献比较（保留冲突与页码/公式定位）
+claude-worker run --cwd /path/to/papers --caller codex --timeout 600 \
+  "只读比较本地两份论文关于 <模型/参数> 的定义、假设与适用条件：逐项定位 PDF/页码公式或行号，保留冲突，不补外部引用。"
+
+# 7) 理论推导与量纲检查（纯理论免填目录模板，仅用合法 cwd）
+claude-worker run --cwd /path/to/allowed_dir --caller claude-code --timeout 600 \
+  "只读核对以下公式推导的每一项量纲、极限情形与可检验预测，标出假设与待确认项；该目录仅作合法 cwd，无需检查目录内容。"
+
+# 8) 独立审稿/竞争性假设（主 Agent 不给倾向）
+claude-worker run --cwd /path/to/manuscript --caller codex --timeout 900 \
+  "以独立审稿人视角检查稿件的核心主张与证据链（页码/章节/图号定位），另列出至少两个竞争解释及可区分预测。"
+```
+
 ## 同步 GitHub（可选）
 
 ```bash
@@ -438,7 +467,7 @@ EOF
 python3 -m unittest tests.test_claude_worker -v
 ```
 
-离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 94 项）覆盖配置严格校验与非 UTF-8/数值溢出/非有限值、护栏、续聊目录恢复、session meta 身份别名/矛盾/重复身份键/相对 original_cwd/多行物理行诊断与拒绝覆盖、session 一致性、calls 身份矛盾与 cwd 拒绝、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符与严格 UTF-8/孤立代理码容错、LF/CRLF/纯 CR 换行与缺失换行/截断残片安全追加、events 文件锁失败 fail-closed 且首次创建不留下空文件、任务-结果 call_id/init call_id 继承关联（顺序无关、重复继承冲突 uncertain 且全部 unassigned、association_source/verified）、session meta.call_ids 完整性校验、身份矛盾物理行与跨文件诊断、缺失/损坏/截断/错序/重复/混合新旧/历史最小证据兼容、result 属性缺失/null/错误事件语义、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置与非 UTF-8 配置跳过探针/非法 allowed_roots 跳过探针与状态修改/状态无副作用；以及 monitor 生命周期/增量偏移/报告长轮询/追问/暂停恢复/在线更新/停止、科学预设异常（残差下降但能量守恒异常、恢复后的 NaN 仍保留、热流符号错误、耦合轮次/局部极值/警告）、轮转/截断/时间回退/部分行/fatal 后继续、崩溃恢复/重复启动/无残留 daemon、参数与路径安全/pid 隔离/正常结束/异常 pid 退出/stale stop、多 monitor 并行/告警去重/可选模型分析与预算及模型失败隔离等；全部使用离线 fake CLI，不产生真实模型请求。
+离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 105 项）覆盖配置严格校验与非 UTF-8/数值溢出/非有限值、护栏、续聊目录恢复、session meta 身份别名/矛盾/重复身份键/相对 original_cwd/多行物理行诊断与拒绝覆盖、session 一致性、calls 身份矛盾与 cwd 拒绝、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符与严格 UTF-8/孤立代理码容错、LF/CRLF/纯 CR 换行与缺失换行/截断残片安全追加、events 文件锁失败 fail-closed 且首次创建不留下空文件、任务-结果 call_id/init call_id 继承关联（顺序无关、重复继承冲突 uncertain 且全部 unassigned、association_source/verified）、session meta.call_ids 完整性校验、身份矛盾物理行与跨文件诊断、缺失/损坏/截断/错序/重复/混合新旧/历史最小证据兼容、result 属性缺失/null/错误事件语义、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置与非 UTF-8 配置跳过探针/非法 allowed_roots 跳过探针与状态修改/状态无副作用；以及 monitor 生命周期/增量偏移/报告长轮询/追问/暂停恢复/在线更新/停止、科学预设异常（残差下降但能量守恒异常、恢复后的 NaN 仍保留、热流符号错误、耦合轮次/局部极值/警告）、轮转/截断/时间回退/部分行/fatal 后继续、崩溃恢复/重复启动/无残留 daemon、参数与路径安全/pid 隔离/正常结束/异常 pid 退出/stale stop、多 monitor 并行/告警去重/可选模型分析与预算及模型失败隔离；v1.4 增加有界 End/pid 排空与无换行尾行/旧 End 后重启/多源 End、原地重写、规则生命周期、多 rank 匹配、权限撤销与恢复校验、模型调度可控时钟/超时/缺失二进制、暂停轮转旧尾排空与不可恢复缺口、来源/代际隔离、损坏边界中断继承与等长历史段歧义、多行 meta 嵌套数组/转义/CR/CRLF/Unicode 物理行号、非 CFD 通用科研工作流编排契约等；全部使用离线 fake CLI，不产生真实模型请求。
 
 ## License
 
