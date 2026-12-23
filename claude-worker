@@ -1426,7 +1426,7 @@ def save_session_meta(sid, original_cwd, model=None, call_id=None, add_dirs=None
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(meta, fh, ensure_ascii=False)
+            fh.write(dumps_json(meta, ensure_ascii=False))
         os.replace(tmp, str(session_meta_path(sid)))
         os.chmod(session_meta_path(sid), 0o600)
     except Exception:
@@ -3156,7 +3156,7 @@ def _check_skills():
             checks.append({"name": "codex_openai_yaml",
                            "status": "PASS" if ok_fields else "FAIL",
                            "message": str(oy) if ok_fields else "missing required interface fields"})
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             checks.append({"name": "codex_openai_yaml", "status": "FAIL", "message": str(e)})
     return checks
 
