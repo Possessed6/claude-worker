@@ -3130,8 +3130,22 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
             "message": _sanitize_text(f"{loc}: {message}"),
         })
 
+    last_corrupt_line = None
+    had_corrupt = False
     if ev_path is not None and ev_path.is_file() and not ev_path.is_symlink():
-        for lineno, msg in iter_jsonl_records(ev_path, diagnostics):
+        for lineno, msg, problem in iter_jsonl_records_full(ev_path, diagnostics):
+            if problem is not None:
+                add_diag("event_boundary_broken", "CorruptEventBoundary", lineno,
+                         f"skipped/corrupt event record ({problem}) breaks "
+                         "init call_id inheritance")
+                if current is not None:
+                    current["corrupt_boundary"] = True
+                    current["corrupt_boundary_line"] = lineno
+                    current["corrupt_boundary_problem"] = problem
+                current = None
+                last_corrupt_line = lineno
+                had_corrupt = True
+                continue
             raw_cid = msg.get("_claude_worker_call_id")
             cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
             if cid:
@@ -3192,6 +3206,9 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                         "session_id": ev_sid, "session_problem": sid_problem,
                         "call_id_conflict": conflict, "line": lineno,
                         "segment_index": seg_index, "result_kind": kind,
+                        "after_corrupt_boundary": bool(
+                            had_corrupt and last_corrupt_line is not None
+                            and lineno > last_corrupt_line),
                     }
                     results.append(entry)
                     if current is not None:
@@ -3481,9 +3498,14 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
         positional = [e for e in unmarked_after if e["segment_index"] is not None]
         legacy_failure_reason = None
         if unseg_entries:
-            reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前"
-            legacy_failure_reason = reason
             for e in unseg_entries:
+                if e.get("after_corrupt_boundary"):
+                    reason = ("无法可靠关联历史结果：结果前存在损坏/可疑事件边界，"
+                              "init 继承已中断")
+                else:
+                    reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前或缺少有效 init 边界"
+                if legacy_failure_reason is None:
+                    legacy_failure_reason = reason
                 add_unassigned(e, reason)
 
         if positional:
@@ -3514,6 +3536,7 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                 and mixed_problem is None
             )
             if can_positional:
+                legacy_items = []
                 for i, seg in enumerate(segments):
                     if seg["call_id"]:
                         continue
@@ -3538,16 +3561,93 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
                                               str(calls[i].get("call_id") or ""),
                                               [prior, e], i, reason)
                         continue
-                    ok, msg = _validate_legacy_pair(calls[i], e, seg, sid,
-                                                    require_full=True)
-                    if ok:
-                        e["association_source"] = "legacy_inferred"
-                        assignments[i] = e
+                    legacy_items.append((i, seg, e))
+                if legacy_items:
+                    candidate_calls = [
+                        i for i in range(len(calls))
+                        if assignments[i] is None and i not in forced_uncertain
+                        and not segments[i]["call_id"]
+                    ]
+                    if len(candidate_calls) != len(legacy_items):
+                        reason = "无法可靠关联历史结果：历史结果与可用调用边界数量/对应关系不一致"
+                        for i, seg, e in legacy_items:
+                            add_unassigned(e, reason)
+                            force(i, "关联不确定：" + reason)
                     else:
-                        add_unassigned(e, f"历史结果校验失败：{msg}")
-                        force(i, "关联不确定：历史结果校验失败：" + msg)
-                        add_diag("legacy_validation_failed", "EvidenceMismatch",
-                                 e["line"], msg)
+                        edges = {}
+                        validation_msgs = {}
+                        for seg_i, seg, e in legacy_items:
+                            valid_calls = []
+                            for ci in candidate_calls:
+                                ok, msg = _validate_legacy_pair(
+                                    calls[ci], e, seg, sid, require_full=True)
+                                if ok:
+                                    valid_calls.append(ci)
+                                else:
+                                    validation_msgs[(seg_i, ci)] = msg
+                            edges[seg_i] = valid_calls
+                        matching_results = []
+                        n_items = len(legacy_items)
+                        items_sorted = sorted(
+                            legacy_items, key=lambda item: (len(edges[item[0]]), item[0]))
+
+                        def backtrack(k, used, assign_map):
+                            if len(matching_results) >= 2:
+                                return
+                            if k == n_items:
+                                matching_results.append(dict(assign_map))
+                                return
+                            seg_i, _seg, _e = items_sorted[k]
+                            for ci in edges[seg_i]:
+                                if ci in used:
+                                    continue
+                                assign_map[seg_i] = ci
+                                used.add(ci)
+                                backtrack(k + 1, used, assign_map)
+                                used.remove(ci)
+                                assign_map.pop(seg_i, None)
+                                if len(matching_results) >= 2:
+                                    return
+
+                        backtrack(0, set(), {})
+                        if len(matching_results) == 1:
+                            amap = matching_results[0]
+                            for seg_i, seg, e in legacy_items:
+                                ci = amap[seg_i]
+                                e["association_source"] = "legacy_inferred"
+                                assignments[ci] = e
+                        elif len(matching_results) == 0:
+                            reason = "历史结果校验失败：没有满足全部证据的历史匹配"
+                            for seg_i, seg, e in legacy_items:
+                                first_msg = None
+                                for ci in candidate_calls:
+                                    if (seg_i, ci) in validation_msgs:
+                                        first_msg = validation_msgs[(seg_i, ci)]
+                                        break
+                                msg = first_msg or reason
+                                add_unassigned(e, f"历史结果校验失败：{msg}")
+                                add_diag("legacy_validation_failed", "EvidenceMismatch",
+                                         e["line"], msg)
+                            for ci in candidate_calls:
+                                force(ci, "关联不确定：" + reason)
+                        else:
+                            reason = ("无法唯一确定历史结果归属：存在多个等价有效历史匹配"
+                                      "（等长/相同证据的历史段）")
+                            lines = [e["line"] for _i, _seg, e in legacy_items]
+                            for seg_i, seg, e in legacy_items:
+                                add_unassigned(e, reason)
+                            for ci in candidate_calls:
+                                force(ci, "关联不确定：" + reason)
+                            msg = (f"ambiguous legacy evidence: at least 2 valid mappings; "
+                                   f"result lines {lines}; calls "
+                                   f"{[calls[ci].get('call_id') for ci in candidate_calls]}")
+                            for _i, _seg, e in legacy_items:
+                                add_diag("result_conflict", "ResultConflict", e["line"], msg)
+                            for ci in candidate_calls:
+                                cline = (call_lines[ci] if call_lines and ci < len(call_lines)
+                                         else None)
+                                add_diag("result_conflict", "ResultConflict", cline, msg,
+                                         file_path=STATE_DIR / "calls.jsonl")
             else:
                 if len(calls) == 0:
                     reason = "无法确认结果所属调用：calls 索引中没有对应调用记录"
@@ -3569,6 +3669,16 @@ def align_show_results(ev_path, sid, calls, meta, diagnostics, call_lines=None,
         # Unresolved segment entries that are neither positional nor assigned
         # (e.g. results inside an init-call-id segment already unassigned above)
         # are covered by the final completeness sweep below.
+
+    # A corrupt/suspicious event line inside an init segment breaks inheritance;
+    # if that call has no trustworthy result, mark it uncertain rather than missing.
+    for seg in segments:
+        if seg.get("corrupt_boundary") and seg.get("call_id"):
+            cidx = call_map.get(seg.get("call_id"))
+            if (cidx is not None and assignments[cidx] is None
+                    and call_lines and cidx < len(call_lines)):
+                force(cidx, "关联不确定：init 事件段存在损坏/可疑事件边界，"
+                            "后续结果继承已中断")
 
     # Forced uncertainty always wins over any tentative assignment. Move the
     # tentative result back to unassigned so no entry is silently dropped or
