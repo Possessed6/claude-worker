@@ -14,6 +14,7 @@ import glob
 import hashlib
 import html as html_mod
 import json
+import math
 import os
 import queue
 import re
@@ -29,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
@@ -569,11 +570,16 @@ def validate_cwd(cwd, cfg):
     raise WorkerError("CWD_NOT_ALLOWED", f"cwd {rp} is outside allowed_roots {roots}")
 
 
-def validate_add_dirs(add_dirs, cwd, cfg):
-    """Validate --add-dir entries (realpath + allowed_roots), dedupe, skip cwd."""
+def validate_add_dirs(add_dirs, cwd, cfg, drop_cwd=True):
+    """Validate --add-dir entries (realpath + allowed_roots) and dedupe.
+
+    drop_cwd=True (explicit --add-dir) ignores entries equal to the current cwd.
+    drop_cwd=False (restoring persisted session add_dirs) keeps them so a
+    temporary --cwd matching a saved add_dir does not erase it from metadata.
+    """
     out = []
     seen = set()
-    if cwd:
+    if drop_cwd and cwd:
         seen.add(os.path.realpath(cwd))
     roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
     for item in (add_dirs or []):
@@ -589,6 +595,19 @@ def validate_add_dirs(add_dirs, cwd, cfg):
         seen.add(rp)
         out.append(rp)
     return out
+
+
+def _validate_cli_number(value, name, allow_zero=False):
+    if type(value) not in (int, float):
+        raise WorkerError("INVALID_ARGS", f"{name} must be a number, got {value!r}")
+    if not math.isfinite(float(value)):
+        raise WorkerError("INVALID_ARGS", f"{name} must be finite, got {value!r}")
+    if allow_zero:
+        if value < 0:
+            raise WorkerError("INVALID_ARGS", f"{name} must be >= 0, got {value!r}")
+    else:
+        if value <= 0:
+            raise WorkerError("INVALID_ARGS", f"{name} must be > 0, got {value!r}")
 
 
 # ---------------------------------------------------------------- redaction / guard
@@ -1552,9 +1571,9 @@ def do_call(args, cfg, task, resume_sid=None):
     if explicit_add_dirs and clear_add_dirs:
         raise WorkerError("INVALID_ARGS", "--clear-add-dirs cannot be combined with --add-dir")
     if explicit_add_dirs:
-        add_dirs = validate_add_dirs(explicit_add_dirs, cwd, cfg)
+        stored_add_dirs = validate_add_dirs(explicit_add_dirs, cwd, cfg, drop_cwd=True)
     elif clear_add_dirs:
-        add_dirs = []
+        stored_add_dirs = []
     elif resume_sid:
         meta = load_session_meta(resume_sid) or {}
         saved_add_dirs = meta.get("add_dirs")
@@ -1564,9 +1583,13 @@ def do_call(args, cfg, task, resume_sid=None):
             raise WorkerError(
                 "AUDIT_ERROR",
                 f"session metadata add_dirs is corrupted (expected list): {resume_sid}")
-        add_dirs = validate_add_dirs(saved_add_dirs, cwd, cfg) if saved_add_dirs else []
+        stored_add_dirs = (validate_add_dirs(saved_add_dirs, cwd, cfg, drop_cwd=False)
+                           if saved_add_dirs else [])
     else:
-        add_dirs = []
+        stored_add_dirs = []
+    # Effective dirs passed to the CLI this call: drop any entry equal to this call's cwd.
+    cwd_rp = os.path.realpath(cwd)
+    add_dirs = [d for d in stored_add_dirs if d != cwd_rp]
 
     readonly = not bool(getattr(args, "write", False))
     if not readonly:
@@ -1579,19 +1602,49 @@ def do_call(args, cfg, task, resume_sid=None):
     env = build_env(cfg)
     model = getattr(args, "model", None) or str(cfg.get("default_model") or "") or None
     effort = getattr(args, "effort", None) or str(cfg.get("default_effort") or "") or None
-    budget = getattr(args, "budget", None)
-    if budget is None:
+    raw_budget = getattr(args, "budget", None)
+    if raw_budget is not None:
+        _validate_cli_number(raw_budget, "--budget", allow_zero=True)
+        budget = raw_budget
+    else:
         db = cfg.get("default_budget_usd") or 0
         budget = db if (isinstance(db, (int, float)) and db > 0) else None
-    total_timeout = float(getattr(args, "timeout", None) or cfg.get("total_timeout_s", 900))
-    stall_timeout = float(getattr(args, "stall_timeout", None) or cfg.get("stall_timeout_s", 180))
+    raw_timeout = getattr(args, "timeout", None)
+    if raw_timeout is not None:
+        _validate_cli_number(raw_timeout, "--timeout", allow_zero=False)
+        total_timeout = float(raw_timeout)
+    else:
+        total_timeout = float(cfg.get("total_timeout_s", 900))
+    raw_stall = getattr(args, "stall_timeout", None)
+    if raw_stall is not None:
+        _validate_cli_number(raw_stall, "--stall-timeout", allow_zero=False)
+        stall_timeout = float(raw_stall)
+    else:
+        stall_timeout = float(cfg.get("stall_timeout_s", 180))
     caller = str(getattr(args, "caller", None) or os.environ.get("CLAUDE_WORKER_CALLER") or "unknown")
 
     if bool(getattr(args, "dry_run", False)):
-        if os.path.islink(str(STATE_DIR)):
-            raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {STATE_DIR}")
-        state_exists = STATE_DIR.exists()
-        state_problems = check_state_permissions() if state_exists else []
+        try:
+            st_root = os.lstat(str(STATE_DIR))
+        except FileNotFoundError:
+            st_root = None
+        except OSError as e:
+            raise WorkerError("AUDIT_ERROR", f"cannot stat state directory {STATE_DIR}: {e}")
+        if st_root is None:
+            state_exists = False
+            state_problems = []
+        else:
+            if stat.S_ISLNK(st_root.st_mode):
+                raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {STATE_DIR}")
+            if st_root.st_uid != os.getuid():
+                raise WorkerError("AUDIT_ERROR", f"state directory not owned by current user: {STATE_DIR}")
+            if not stat.S_ISDIR(st_root.st_mode):
+                raise WorkerError("AUDIT_ERROR", f"state path is not a directory: {STATE_DIR}")
+            state_exists = True
+            state_problems = check_state_permissions()
+            fatal = [p for p in state_problems if "too open" not in p]
+            if fatal:
+                raise WorkerError("AUDIT_ERROR", "; ".join(fatal[:3]))
         payload = make_payload(
             ok=True, is_error=False, result="", error=None, error_code=None,
             session_id=resume_sid, call_id=None, cwd=cwd, original_cwd=original_cwd,
@@ -1918,7 +1971,7 @@ def do_call(args, cfg, task, resume_sid=None):
         if effective_sid:
             try:
                 save_session_meta(effective_sid, original_cwd, model=model_seen or model,
-                                  call_id=call_id, add_dirs=add_dirs)
+                                  call_id=call_id, add_dirs=stored_add_dirs)
             except Exception as e:
                 audit_warnings.append(f"session meta write failed: {e}")
 
@@ -2188,8 +2241,9 @@ def cmd_list(args, cfg):
         else:
             sid_short = str(r.get("session_id") or "-")[:8]
             task_line = " ".join(str(r.get("task", "")).split())
+            caller_line = " ".join(str(r.get("caller", "?")).split()) or "?"
             print(f"{r.get('ts', '?')}  {status}  {sid_short}  "
-                  f"{r.get('duration_s', '?')}s  {r.get('caller', '?')}  {task_line[:80]}")
+                  f"{r.get('duration_s', '?')}s  {caller_line}  {task_line[:80]}")
     return 0
 
 

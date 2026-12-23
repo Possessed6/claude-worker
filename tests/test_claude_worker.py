@@ -66,6 +66,8 @@ class Base(unittest.TestCase):
             "CLAUDE_WORKER_CONFIG": str(self.cfg_path),
             "CLAUDE_WORKER_STATE_DIR": str(self.state),
             "FAKE_CLAUDE_LOG": str(self.fake_log),
+            # simulated auth env so offline tests do not depend on host env
+            "ANTHROPIC_AUTH_TOKEN": "simulated-auth-token",
         })
         self.write_config()
 
@@ -763,6 +765,79 @@ class TestCallIntegration(Base):
         d4 = self.parse(self.run_cw(["resume", sid, "--add-dir", str(dirc), "ECHO:four"]))
         self.assertEqual(d4["add_dirs"], [real_c])
         self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_c])
+
+    def test_resume_cwd_equal_saved_add_dir(self):
+        real_b = os.path.realpath(str(self.dirB))
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB), "ECHO:one"]))
+        sid = d1["session_id"]
+        meta_path = self.state / "sessions" / f"{sid}.json"
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_b])
+        # temporary --cwd equal to a saved add_dir: effective add_dirs becomes [],
+        # but persisted session metadata must keep B.
+        d2 = self.parse(self.run_cw(["resume", sid, "--cwd", str(self.dirB), "ECHO:two"]))
+        self.assertTrue(d2["ok"], d2)
+        self.assertEqual(d2["cwd"], str(self.dirB))
+        self.assertEqual(d2["original_cwd"], str(self.dirA))
+        self.assertEqual(d2["add_dirs"], [])
+        self.assertEqual(self.fake_entries()[-1]["add_dirs"], [])
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_b])
+        # returning to the default cwd restores B
+        d3 = self.parse(self.run_cw(["resume", sid, "ECHO:three"]))
+        self.assertTrue(d3["ok"], d3)
+        self.assertEqual(d3["cwd"], str(self.dirA))
+        self.assertEqual(d3["add_dirs"], [real_b])
+        self.assertEqual(self.fake_entries()[-1]["add_dirs"], [real_b])
+        self.assertEqual(json.loads(meta_path.read_text())["add_dirs"], [real_b])
+
+    def test_dry_run_rejects_state_regular_file(self):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text("not a directory")
+        r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"])
+        self.assertEqual(r.returncode, 2)
+        d = self.parse(r)
+        self.assertEqual(d["error_code"], "AUDIT_ERROR")
+        self.assertTrue(d["dry_run"])
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.parse(r)["error_code"], "AUDIT_ERROR")
+        self.assertEqual(self.fake_entries(), [])
+
+    def test_nonfinite_and_negative_cli_values(self):
+        def strict_json(s):
+            def bad(x):
+                raise ValueError(f"non-finite JSON constant: {x}")
+            return json.loads(s, parse_constant=bad)
+        for extra in (["--timeout", "-1"], ["--stall-timeout", "0"],
+                      ["--budget", "-5"], ["--budget", "nan"],
+                      ["--stall-timeout", "inf"]):
+            with self.subTest(extra=extra):
+                r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA)] + extra + ["ECHO:x"])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                d = strict_json(r.stdout)
+                self.assertFalse(d["ok"])
+                self.assertEqual(d["error_code"], "INVALID_ARGS")
+                self.assertTrue(d["dry_run"])
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "--timeout", "-1", "ECHO:x"])
+        self.assertEqual(r.returncode, 2)
+        d = strict_json(r.stdout)
+        self.assertEqual(d["error_code"], "INVALID_ARGS")
+        self.assertEqual(self.fake_entries(), [])
+
+    def test_auth_env_forwarding_isolated(self):
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"],
+                        env_extra={"ANTHROPIC_AUTH_TOKEN": "simulated-auth-token-2"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.parse(r)
+        self.assertTrue(d["ok"])
+        self.assertTrue(self.fake_entries()[-1]["has_auth_env"])
+
+    def test_list_multiline_caller(self):
+        self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--caller", "team\ncase", "ECHO:one"]))
+        self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--caller", "other", "ECHO:two"]))
+        lines = self.run_cw(["list", "--limit", "10"]).stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("team case", lines[0])
+        self.assertTrue(all("\n" not in x for x in lines))
 
     def test_list_single_line_and_show_add_dirs(self):
         d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--add-dir", str(self.dirB), "line1\nline2"]))
