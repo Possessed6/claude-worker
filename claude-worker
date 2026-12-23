@@ -4062,7 +4062,7 @@ MONITOR_DEFAULT_CONTROL_POLL_S = 1.0
 MONITOR_DEFAULT_MAX_READ_BYTES = 262144
 MONITOR_MAX_PARTIAL_BYTES = 262144
 MONITOR_MAX_SNIPPET_CHARS = 800
-MONITOR_MAX_STATE_ANOMALIES = 2000
+MONITOR_MAX_STATE_ANOMALIES = 10000
 MONITOR_ERROR_CODES = {
     "MONITOR_NOT_FOUND", "MONITOR_EXISTS", "MONITOR_BUSY", "MONITOR_START_FAILED",
     "MONITOR_STOP_TIMEOUT", "ASK_TIMEOUT", "UPDATE_TIMEOUT", "INVALID_MONITOR_STATE",
@@ -5463,14 +5463,15 @@ def _monitor_update_derived(state, alive=True, now=None):
     anomalies = state.get("anomalies") or []
     rule_names = state.get("rule_metric_names") or []
     missing_rules = [n for n in rule_names if n not in (state.get("metrics") or {})]
+    no_metrics = not bool(state.get("metrics"))
     if anomalies:
         sev = max((a.get("severity") for a in anomalies),
                   key=lambda s: MONITOR_SEVERITY_RANK.get(s, 0))
-        if sev in ("normal", "note") and (data_status in ("missing", "unreadable")
-                                           or recognized == 0 or missing_rules):
+        if sev in ("normal", "note") and (data_status != "ok"
+                                           or recognized == 0 or missing_rules or no_metrics):
             sev = "unknown"
     else:
-        if data_status in ("missing", "unreadable") or recognized == 0 or missing_rules:
+        if data_status != "ok" or recognized == 0 or missing_rules or no_metrics:
             sev = "unknown"
         else:
             sev = "normal"
@@ -7527,7 +7528,7 @@ def _monitor_force_stop_daemon(root, state, mid):
         return False
     try:
         cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-        if "__daemon" not in cmdline or str(mid) not in cmdline:
+        if "__daemon" not in cmdline or str(mid) not in cmdline or "monitor" not in cmdline:
             return False
         os.kill(int(pid), signal.SIGTERM)
         return True

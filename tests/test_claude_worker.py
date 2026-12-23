@@ -3830,6 +3830,14 @@ class TestMonitor(Base):
         r, stopd = self.mon("stop", "m-pid", "--wait", "5", "--json")
         self.assertEqual(r.returncode, 0, stopd)
         self.assertIsNone(sim.poll(), "monitor stop must not kill the monitored simulation")
+        for pth in [self.state / "monitors"] + list((self.state / "monitors").rglob("*")):
+            if pth.name.startswith(".start-"):
+                continue
+            mode = stat.S_IMODE(pth.lstat().st_mode)
+            if pth.is_dir():
+                self.assertEqual(mode, 0o700, f"monitor dir mode {pth}")
+            elif pth.is_file():
+                self.assertEqual(mode, 0o600, f"monitor file mode {pth}")
         # normal end marker -> automatic final report, daemon exits, cannot resume/ask
         log_end = self.case / "end.log"
         log_end.write_text("Time = 1.0\nSolving for p, Initial residual = 0.1, Final residual = 1e-4, No Iterations = 1\nEnd\n",
@@ -3874,7 +3882,7 @@ class TestMonitor(Base):
         log2 = self.case / "p2.log"
         log1.write_text("Time = 1.0\nSolving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
                         encoding="utf-8")
-        log2.write_text("Time = 1.0\n", encoding="utf-8")
+        log2.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n", encoding="utf-8")
         self.start_mon("m-p1", log1, interval="0.06", report_interval="20")
         self.start_mon("m-p2", log2, interval="0.06", report_interval="20")
         self.wait_for(lambda: self.state_of("m-p1")["checks"] >= 1
@@ -3958,7 +3966,7 @@ class TestMonitor(Base):
             f'allowed_roots = ["{self.root}"]\nbinary = "{self.home / "missing-claude"}"\n',
             encoding="utf-8")
         log2 = self.case / "mf.log"
-        log2.write_text("Time = 1.0\n", encoding="utf-8")
+        log2.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n", encoding="utf-8")
         env = {"CLAUDE_WORKER_CONFIG": str(badcfg)}
         r = self.run_cw(["monitor", "start", "--id", "m-model-fail", "--cwd", str(self.case),
                          "--log", str(log2), "--interval-s", "0.1",
@@ -3981,6 +3989,37 @@ class TestMonitor(Base):
         r2 = self.run_cw(["monitor", "stop", "m-model-fail", "--wait", "5", "--json"],
                          env_extra=env)
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        # model timeout: wrapper timeout kills the slow fake child, monitor continues
+        slow = self.case / "slow_claude.py"
+        slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+        os.chmod(slow, 0o755)
+        slowcfg = self.home / "slow_binary_config.toml"
+        slowcfg.write_text(
+            f'allowed_roots = ["{self.root}"]\nbinary = "{slow}"\n', encoding="utf-8")
+        log3 = self.case / "mt.log"
+        log3.write_text("Time = 1.0\nSolving for p, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n",
+                        encoding="utf-8")
+        env3 = {"CLAUDE_WORKER_CONFIG": str(slowcfg)}
+        r3 = self.run_cw(["monitor", "start", "--id", "m-model-timeout", "--cwd", str(self.case),
+                          "--log", str(log3), "--interval-s", "0.1",
+                          "--report-interval-s", "0.2", "--control-poll-s", "0.03",
+                          "--duration-s", "20", "--model-analysis",
+                          "--max-model-requests", "1", "--model-timeout-s", "0.4",
+                          "--json"], env_extra=env3, timeout=30)
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self._monitor_cleanup.append((self.state, "m-model-timeout"))
+        self.wait_for(lambda: self.state_of("m-model-timeout")["model_requests"] >= 1
+                      and self.state_of("m-model-timeout")["model_errors"] >= 1, timeout=8)
+        stt = self.state_of("m-model-timeout")
+        self.assertEqual(stt["status"], "running")
+        self.assertEqual(stt["severity"], "normal")
+        checks_t = stt["checks"]
+        self.append_bytes(log3, "Time = 2.0\n")
+        self.wait_for(lambda: self.state_of("m-model-timeout")["physical_time"] == 2.0
+                      and self.state_of("m-model-timeout")["checks"] > checks_t)
+        r4 = self.run_cw(["monitor", "stop", "m-model-timeout", "--wait", "5", "--json"],
+                         env_extra=env3)
+        self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
 
 
 class TestDoctor(Base):
