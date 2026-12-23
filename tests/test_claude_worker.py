@@ -284,16 +284,27 @@ class TestUnitFunctions(Base):
         dl.write_text("ok")
         deny = self.dirB / ".env"
         deny.write_text("X=1")
-        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n')
+        secretdir = self.dirB / "secretdir"
+        secretdir.mkdir()
+        secret = secretdir / "dummy.txt"
+        secret.write_text("dummy")
+        self.cfg_path.write_text(
+            f'allowed_roots = ["{self.root}"]\nextra_deny_paths = ["{secretdir}"]\n')
 
         def guard(payload):
             return subprocess.run([sys.executable, str(WRAPPER), "__guard"],
                                   input=json.dumps(payload), capture_output=True, text=True,
                                   env=self.env, cwd=str(self.dirA))
+        # a normal file inside an add-dir directory is allowed
         r = guard({"tool_name": "Read", "tool_input": {"file_path": str(dl)}, "cwd": str(self.dirA)})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), "")
+        # deny_name_globs still applies inside add-dir
         r = guard({"tool_name": "Read", "tool_input": {"file_path": str(deny)}, "cwd": str(self.dirA)})
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("deny", r.stdout)
+        # deny_paths / extra_deny_paths still apply inside add-dir
+        r = guard({"tool_name": "Read", "tool_input": {"file_path": str(secret)}, "cwd": str(self.dirA)})
         self.assertEqual(r.returncode, 0)
         self.assertIn("deny", r.stdout)
 

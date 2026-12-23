@@ -34,6 +34,10 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 # 新任务（默认只读；--cwd 必须在允许目录内）
 /home/mhr23/.local/bin/claude-worker run --cwd "<绝对路径>" --caller "<你的名字>" --timeout 600 "<自包含任务说明>"
 
+# 跨目录只读：优先最小 --cwd + --add-dir（可重复），不要用过宽的祖先目录当 --cwd
+/home/mhr23/.local/bin/claude-worker run --cwd "<算例或项目目录>" --add-dir "<相关源码目录>" \
+  --caller "<你的名字>" --timeout 600 "<自包含任务说明>"
+
 # 续聊（默认恢复该会话原始工作目录）
 /home/mhr23/.local/bin/claude-worker resume <session_id> "<追问>"
 
@@ -48,7 +52,7 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 
 实际支持的参数（完整列表见 `claude-worker run --help`）：
 
-- `run`：`--cwd DIR`、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`、`--resume SESSION_ID`（`--write` 默认禁用，不要使用）
+- `run`：`--cwd DIR`、`--add-dir DIR`（可重复；同样校验 allowed_roots 与存在性）、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`、`--resume SESSION_ID`（`--write` 默认禁用，不要使用）
 - `resume`：同上选项 + `<session_id>` 与消息
 - `show`：`<session_id>`（支持唯一前缀）、`--text`、`--json`、`--paths`
 - `list`：`--limit N`、`--json`、`--full`、`--caller`、`--status success|failed`
@@ -67,7 +71,16 @@ else:
     print("session:", d["session_id"], "call:", d["call_id"], "transcript:", d["transcript"])
 ```
 
-关键字段：`ok`、`is_error`、`result`（成功时的最终汇报；失败时可能为空，错误在 `error` / `error_code`）、`session_id`、`call_id`、`cwd`、`original_cwd`、`resumed`、`resume_of`、`transcript`、`events`、`usage`、`total_cost_usd`（客户端估算，不是实际账单）、`duration_s`、`queue_duration_s`、`audit_ok`、`audit_error`。
+关键字段：`ok`、`is_error`、`result`（成功时的最终汇报；失败时可能为空，错误在 `error` / `error_code`）、`session_id`、`call_id`、`cwd`、`original_cwd`、`add_dirs`、`resumed`、`resume_of`、`transcript`、`events`、`usage`、`total_cost_usd`（客户端估算，不是实际账单）、`duration_s`、`queue_duration_s`、`audit_ok`、`audit_error`。
+
+## 同步阻塞与宿主超时（重要）
+
+`run` / `resume` 是**同步阻塞**调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须：
+
+- 把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 **900000 ms**（15 分钟）；
+- 或者改为后台执行，然后定时用 `claude-worker list` / `show <session_id>` 轮询。
+
+被宿主超时杀掉的调用会在审计中留下 `INTERRUPTED` 记录，可用 `claude-worker list --status failed` 与 `claude-worker show <session_id> --text` 排查。
 
 - 必须检查进程退出码、`ok`、`is_error`；失败时如实报告 `error_code` 与 `error`，不要假装成功。
 - 失败或部分完成时，把 `session_id` 记下来供排查/续聊。
@@ -79,6 +92,13 @@ else:
   --cwd /mnt/sdb/mhr23/hy2foam_transpiration \
   --caller my-agent --timeout 600 \
   "只读分析 hyStrath 求解器中 <某变量> 的定义与调用链。输出：结论摘要；关键证据（文件路径:行号）；分析说明；不确定之处。不要修改任何文件。"
+
+# 跨目录（例：算例目录 + 求解器源码目录）
+/home/mhr23/.local/bin/claude-worker run \
+  --cwd /mnt/sdb/mhr23/hy2foam_transpiration/mhr_cases/4.2Ma_cone_VOF \
+  --add-dir /mnt/sdb/mhr23/hy2foam_transpiration/hystrath-v1706 \
+  --caller my-agent --timeout 600 \
+  "只读对比算例设置与求解器源码对应项，给文件:行号证据。"
 ```
 
 ## 科研分析要求（CFD / OpenFOAM / hy2Foam）
@@ -134,6 +154,8 @@ Worker 的模型由 Claude Code 的配置决定（本机为外部模型服务，
 
 - 必须通过 wrapper 调用，不要绕过它直接调用 `claude -p`（wrapper 负责工具限制、超时、锁、审计与敏感路径防护）。
 - 默认只读工具集只有 `Glob`、`Grep`、`Read`，没有 `Bash`、`Edit`、`Write`、`WebFetch`。
-- `resume` 默认恢复会话的原始工作目录；显式 `--cwd` 切换目录会重新校验 `allowed_roots`。
+- `resume` 默认恢复会话的原始工作目录和 `add_dirs`；显式 `--cwd` / `--add-dir` 会重新校验 `allowed_roots` 并以新值更新会话记录。
+- 优先使用最小 `--cwd` 加 `--add-dir` 组合多个目录，不要用很宽的祖先目录当 `--cwd`。
+- 工具执行期间（已发出 `tool_use`、等待 `tool_result`，如大日志 Grep / 慢 Read）静默不会触发 `STALL_TIMEOUT`；模型自身长时间无输出仍受 `stall_timeout_s` 限制；整次调用始终受 `total_timeout_s` 限制。超大日志任务请适当调大 `--timeout`。
 - 需要更多细节时用 `claude-worker show <session_id> --text`，不要让 Worker 重复叙述。
 - 把 Worker 的最终汇报整理后汇报给用户，不要直接倾倒原始 JSON（除非用户要求）。

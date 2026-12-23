@@ -85,7 +85,10 @@ claude-worker doctor --no-probe
 claude-worker doctor --json
 ```
 
-`run` / `resume` 选项：`--cwd DIR`、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`（任务写 `-` 从 stdin 读）、`--resume SESSION_ID`（run 用）。`--write` 仅在配置 `allow_write = true` 时可用，默认拒绝。
+`run` / `resume` 选项：`--cwd DIR`、`--add-dir DIR`（可重复）、`--caller LABEL`、`--timeout S`、`--stall-timeout S`、`--model NAME`、`--effort LEVEL`、`--budget USD`、`--task-file FILE`（任务写 `-` 从 stdin 读）、`--resume SESSION_ID`（run 用）。`--write` 仅在配置 `allow_write = true` 时可用，默认拒绝。
+
+- `--add-dir DIR`：让 Worker 额外读取另一个目录（推荐：`--cwd` 设为算例或项目目录，再用 `--add-dir` 补充关联源码目录，不要把 `--cwd` 设成过宽的祖先目录）。每个目录都用 realpath 校验：不存在/不是目录报 `INVALID_CWD`（exit 2，不启动子进程），不在 `allowed_roots` 内报 `CWD_NOT_ALLOWED`（exit 2，不启动子进程）；与 `cwd` 相同或重复的目录去重后忽略。敏感路径 `deny_paths`/`deny_name_globs` 仍然生效。`calls.jsonl`、`sessions/<sid>.json` 和返回 JSON 的 `add_dirs` 字段都会记录它；`resume` 不传 `--add-dir` 时从会话元数据恢复并重新校验，显式传入则以新值为准并更新记录。
+- **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
 
 返回 JSON（成功与失败结构一致，缺失值为 `null`）：
 
@@ -94,7 +97,7 @@ claude-worker doctor --json
   "ok": true, "is_error": false, "result": "最终汇报全文……",
   "error": null, "error_code": null,
   "session_id": "5b3f2c1a-...", "call_id": "a1b2c3d4e5f60708",
-  "cwd": "/abs/dir", "original_cwd": "/abs/dir",
+  "cwd": "/abs/dir", "original_cwd": "/abs/dir", "add_dirs": [],
   "resumed": false, "resume_of": null,
   "model": "deepseek-flash[1m]",
   "duration_s": 4.31, "queue_duration_s": 0.0,
@@ -144,6 +147,12 @@ claude-worker doctor --json
 ```bash
 claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration --caller codex --timeout 600 \
   "只读分析 hyStrath 求解器中某变量的定义与调用链，输出结论摘要、关键证据（文件路径:行号）、不确定之处。不要修改任何文件。"
+
+# 跨目录只读：--cwd 只设算例/项目目录，用 --add-dir 补充另一个源码目录，不要用过宽的祖先目录当 --cwd
+claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration/mhr_cases/4.2Ma_cone_VOF \
+  --add-dir /mnt/sdb/mhr23/hy2foam_transpiration/hystrath-v1706 \
+  --caller codex --timeout 600 \
+  "只读对比算例配置与 hyStrath 求解器源码中的对应设置，输出文件路径:行号证据与差异。"
 ```
 
 ## 7. 续聊
@@ -156,6 +165,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 
 - 续聊默认恢复会话原始工作目录 `original_cwd`（来自 `sessions/<sid>.json`；历史会话依次回退到 events 的 init 事件 cwd、calls 索引），不会静默使用调用方当前目录；无法确定时要求显式 `--cwd`。
 - 显式 `--cwd` 切换目录会重新校验 `allowed_roots`；`original_cwd` 保持不变。
+- `add_dirs` 同样从 `sessions/<sid>.json` 恢复并重新做存在性与 `allowed_roots` 校验（恢复的目录越界报 `CWD_NOT_ALLOWED`、缺失报 `INVALID_CWD`，且不启动子进程）；显式 `--add-dir` 以新值为准并更新元数据。
 - 同一 `session_id` 同时只能有一个 `resume`；底层返回的 session_id 与请求不一致会报 `SESSION_ID_MISMATCH`。
 
 ## 8. 并发调用
@@ -172,7 +182,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 
 ## 10. 查询 JSON 审计记录
 
-- 索引：`~/.local/state/claude-worker/calls.jsonl`（每行一次调用的摘要：`ts`、`call_id`、`caller`、`cwd`、`original_cwd`、`mode`、`task`、`resume_of`、`session_id`、`ok`、`is_error`、`error_code`、`duration_s`、`queue_duration_s`、`usage`、`total_cost_usd`、`transcript`、`events` 等）。
+- 索引：`~/.local/state/claude-worker/calls.jsonl`（每行一次调用的摘要：`ts`、`call_id`、`caller`、`cwd`、`original_cwd`、`add_dirs`、`mode`、`task`、`resume_of`、`session_id`、`ok`、`is_error`、`error_code`、`duration_s`、`queue_duration_s`、`usage`、`total_cost_usd`、`transcript`、`events` 等）。
 - `claude-worker list --json` 返回 `{"count": N, "calls": [...]}`，支持 `--caller`、`--status success|failed`、`--limit`、`--full`。
 - `claude-worker show <sid> --json` 返回 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results`；支持唯一前缀。
 
@@ -180,7 +190,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 
 三个概念区分开：
 
-- **允许在哪个目录启动**：`allowed_roots`，realpath 前缀校验（防 `..` 和符号链接逃逸）。
+- **允许在哪个目录启动**：`allowed_roots`，realpath 前缀校验（防 `..` 和符号链接逃逸）。应优先用**最小的 `--cwd` 加 `--add-dir`** 来组合多个目录（例如 `--cwd` 只设算例目录、`--add-dir` 指向求解器源码目录），而不是把 `--cwd` 设成很宽的祖先目录；每个 `--add-dir` 同样做 realpath 与 `allowed_roots` 校验，并继续受 `deny_paths`/`deny_name_globs` 约束。
 - **允许读取哪些文件**：默认只读工具 `Glob/Grep/Read` 只在工作目录/附加目录内无需审批；外部路径在 `--permission-prompts none` 下自动被拒。另外对 `deny_paths` / `extra_deny_paths` / `deny_name_globs` 做两层拦截：Claude Code 官方 `permissions.deny` 的 `Read(...)` 规则（进程级 `--settings`，不改用户全局配置）+ `PreToolUse` hook 按实际 `tool_input` 路径（含 realpath）判断（Glob 拒绝绝对路径和 `..` 遍历模式）。默认拒绝 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.azure`、`~/.config/gcloud`、`~/.config/gh`、`~/.kube`、`~/.docker`、`.netrc`、`.git-credentials`、`.gitconfig`、`.config/git`、`.npmrc`、`.pypirc`、`.pgpass`、shell history、`~/.claude`、`~/.config/claude-worker/sync.env`、审计目录本身，以及 `.env*`、`*.pem`、`*.key`、`id_rsa*` 等文件名模式。
 - **允许将哪些内容发送给外部模型**：Worker 的模型与网关由 Claude Code 配置决定（本机为 DeepSeek）；任务文本、读取的文件内容和工具结果都会发送给该外部模型。wrapper 只能按路径/文件名做合理拦截，**不是完整沙箱**：递归 Grep/Glob 在父目录搜索时对子目录的过滤依赖 Claude Code 的 deny 规则尽力而为，无法保证 100%；不要把不允许外发的数据交给 Worker。
 
@@ -194,8 +204,8 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 |---|---|---|
 | `INVALID_CONFIG` | 配置文件解析/校验失败（含行号） | 2 |
 | `INVALID_ARGS` | 参数错误 / 缺任务 | 2 |
-| `INVALID_CWD` | cwd 不存在/非法/无法确定历史会话原始目录（需显式 `--cwd`） | 2 |
-| `CWD_NOT_ALLOWED` | cwd 不在 allowed_roots 内（含符号链接逃逸） | 2 |
+| `INVALID_CWD` | cwd 或 `--add-dir` 不存在/非法/无法确定历史会话原始目录（需显式 `--cwd`） | 2 |
+| `CWD_NOT_ALLOWED` | cwd 或 `--add-dir` 不在 allowed_roots 内（含符号链接逃逸） | 2 |
 | `WRITE_DISABLED` | 请求 `--write` 但 `allow_write=false` | 2 |
 | `WRITE_LOCK_BUSY` | 同目录已有写者 | 2 |
 | `INVALID_SESSION` | session_id 非法 | 2 |
@@ -220,7 +230,10 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 - **`doctor` 报 config FAIL**：按提示的行号和原因修 `~/.config/claude-worker/config.toml`；注意布尔值不要加引号。
 - **`claude binary not found`**：`which claude` 确认 PATH；或配置 `binary` 绝对路径；升级 Claude Code 后先跑 `claude-worker doctor`。
 - **认证 / 401 / 模型异常**：确认 Claude Code 自己能跑（`claude -p "ok" --output-format json`）；wrapper 复用 `~/.claude/settings.json` 的模型与凭据。
-- **超时**：调大 `total_timeout_s`/`stall_timeout_s` 或拆小任务；`CLAUDE_CODE_EFFORT_LEVEL` 太高会变慢。心跳不断但无进展也会触发 `STALL_TIMEOUT`（设计如此）。
+- **超时与宿主命令超时**：`run`/`resume` 同步阻塞，最坏约 `queue_timeout_s + total_timeout_s`。宿主命令超时要大于 `--timeout` 加排队余量（`--timeout 600` 时宿主至少 900000 ms），或后台执行后用 `show`/`list` 轮询；被宿主杀掉的调用记录为 `INTERRUPTED`。`CLAUDE_CODE_EFFORT_LEVEL` 太高会变慢；心跳不断但无进展仍会触发 `STALL_TIMEOUT`（设计如此）。
+- **模型无输出 / 工具执行期间的 stall**：工具执行期间（assistant 发出 `tool_use` 等待 `tool_result`，如大日志 Grep、慢 Read）不会触发 `STALL_TIMEOUT`；模型自身长时间无输出仍受 `stall_timeout_s` 限制；整次调用始终受 `total_timeout_s` 限制。超大日志任务请适当调大 `--timeout`（必要时也调大 `--stall-timeout`）。
+- **wrapper 被 SIGKILL 后的子进程**：Linux 上子进程设置了父进程死亡信号（`PR_SET_PDEATHSIG=SIGTERM`），wrapper 被 SIGKILL 后子 Claude 会在数秒内退出；非 Linux 平台优雅降级（不设置该信号）。
+- **`--add-dir` 被拒绝**：目录不存在/不是目录报 `INVALID_CWD`，不在 `allowed_roots` 内报 `CWD_NOT_ALLOWED`，均发生在启动子进程之前；即使目录允许，敏感路径 `deny_paths`/名称模式仍会拦截。
 - **读敏感文件被拒**：这是预期行为（permissions.deny 或 `__guard` hook）；确需读取时修改 `deny_paths`/`extra_deny_paths`，但请先评估数据外发风险。
 - **找不到历史**：`claude -p` 会话不进 Claude Code 历史选择器；看 `transcripts/` 或 `claude --resume <id>`。
 - **skill 未被触发**：显式提 `claude-worker`；或把规则写进调用方的 `CLAUDE.md`/`AGENTS.md`。
