@@ -2293,6 +2293,9 @@ class TestAuditUnicodeAndAlignment(Base):
             {"call_id": "m5", "caller": "c", "cwd": str(self.dirA),
              "task": "task error-no-text", "session_id": sid, "ok": False,
              "is_error": True, "result_chars": 0},
+            {"call_id": "m6", "caller": "c", "cwd": str(self.dirA),
+             "task": "task error-null", "session_id": sid, "ok": False,
+             "is_error": True, "result_chars": 0},
         ]
         (st / "calls.jsonl").write_text(
             "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
@@ -2309,6 +2312,8 @@ class TestAuditUnicodeAndAlignment(Base):
              "session_id": sid, "_claude_worker_call_id": "m4"},
             {"type": "result", "is_error": True, "session_id": sid,
              "_claude_worker_call_id": "m5"},
+            {"type": "result", "is_error": True, "result": None,
+             "session_id": sid, "_claude_worker_call_id": "m6"},
         ]
         ev_path = st / "events" / f"{sid}.jsonl"
         ev_path.write_text("\n".join(json.dumps(x) for x in events) + "\n",
@@ -2317,11 +2322,11 @@ class TestAuditUnicodeAndAlignment(Base):
         r = self.run_cw(["show", sid, "--json"], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         sj = self.strict_json(r.stdout)
-        self.assertEqual(sj["results"], ["ok", "boom", ""])
+        self.assertEqual(sj["results"], ["ok", "boom", "", ""])
         self.assertNotIn("null", sj["results"])
         statuses = [x["status"] for x in sj["call_results"]]
         self.assertEqual(statuses, ["uncertain", "uncertain", "matched",
-                                    "matched", "matched"])
+                                    "matched", "matched", "matched"])
         self.assertIsNone(sj["call_results"][0]["result"])
         self.assertIsNone(sj["call_results"][1]["result"])
         self.assertIn("属性缺失", sj["call_results"][0]["message"])
@@ -2331,6 +2336,8 @@ class TestAuditUnicodeAndAlignment(Base):
         self.assertTrue(sj["call_results"][3]["is_error"])
         self.assertEqual(sj["call_results"][4]["result"], "")
         self.assertEqual(sj["call_results"][4]["result_kind"], "error_missing")
+        self.assertEqual(sj["call_results"][5]["result"], "")
+        self.assertEqual(sj["call_results"][5]["result_kind"], "error_null")
         self.assertEqual([x["result_kind"] for x in sj["invalid_results"]],
                          ["missing", "null"])
         diag_lines = sorted(x["line"] for x in sj["diagnostics"]
@@ -2346,7 +2353,7 @@ class TestAuditUnicodeAndAlignment(Base):
                               lines[i + 1][len("   result: "):]))
         self.assertEqual([x[0] for x in pairs],
                          ["task missing", "task null", "task normal",
-                          "task error", "task error-no-text"])
+                          "task error", "task error-no-text", "task error-null"])
         self.assertIn("结果无效", pairs[0][1])
         self.assertIn("属性缺失", pairs[0][1])
         self.assertIn("结果无效", pairs[1][1])
@@ -2354,7 +2361,64 @@ class TestAuditUnicodeAndAlignment(Base):
         self.assertEqual(pairs[2][1], "ok")
         self.assertEqual(pairs[3][1], "boom")
         self.assertIn("错误事件", pairs[4][1])
+        self.assertIn("错误事件", pairs[5][1])
         self.assertIn("无效 result 事件", rt.stdout)
+
+    def test_association_order_duplicates_and_mixed_errors(self):
+        sid = "68686868-1111-2222-3333-444444444444"
+        st = self.home / "assoc_order"
+        (st / "events").mkdir(parents=True)
+        calls = [{"call_id": f"c{i}", "caller": "x", "cwd": str(self.dirA),
+                  "task": f"T{i}", "session_id": sid, "ok": True,
+                  "is_error": False, "result_chars": 2} for i in (1, 2, 3)]
+        (st / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in calls) + "\n", encoding="utf-8")
+        events = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "result": "r2",
+             "session_id": sid, "_claude_worker_call_id": "c2"},
+            {"type": "result", "is_error": False, "result": "r1",
+             "session_id": sid, "_claude_worker_call_id": "c1"},
+            {"type": "result", "is_error": False, "result": "r3a",
+             "session_id": sid, "_claude_worker_call_id": "c3"},
+            {"type": "result", "is_error": False, "result": "r3b",
+             "session_id": sid, "_claude_worker_call_id": "c3"},
+        ]
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in events) + "\n", encoding="utf-8")
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertEqual([x["result"] for x in sj["call_results"][:2]],
+                         ["r1", "r2"])
+        self.assertEqual(sj["call_results"][2]["status"], "uncertain")
+        self.assertEqual([x["result"] for x in sj["unassigned_results"]],
+                         ["r3a", "r3b"])
+        self.assertEqual(sj["results"], ["r2", "r1", "r3a", "r3b"])
+
+        sid2 = "79797979-1111-2222-3333-444444444444"
+        st2 = self.home / "assoc_dup_calls"
+        (st2 / "events").mkdir(parents=True)
+        dup = [
+            {"call_id": "dup", "caller": "x", "cwd": str(self.dirA),
+             "task": "D1", "session_id": sid2, "ok": True, "is_error": False},
+            {"call_id": "dup", "caller": "x", "cwd": str(self.dirA),
+             "task": "D2", "session_id": sid2, "ok": True, "is_error": False},
+        ]
+        (st2 / "calls.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in dup) + "\n", encoding="utf-8")
+        (st2 / "events" / f"{sid2}.jsonl").write_text(
+            json.dumps({"type": "result", "is_error": False, "result": "rd",
+                        "session_id": sid2,
+                        "_claude_worker_call_id": "dup"}) + "\n",
+            encoding="utf-8")
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        sj2 = self.strict_json(self.run_cw(["show", sid2, "--json"],
+                                           env_extra=env2).stdout)
+        self.assertEqual([x["status"] for x in sj2["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual(len(sj2["unassigned_results"]), 1)
 
     def test_session_id_contradiction_not_matched(self):
         sid = "66666666-1111-2222-3333-444444444444"
