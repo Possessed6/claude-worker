@@ -1956,8 +1956,10 @@ class EventWriter:
         except OSError:
             if created and not locked:
                 try:
+                    fst = os.fstat(fd)
                     st = os.lstat(str(self.path))
-                    if stat.S_ISREG(st.st_mode) and st.st_size == 0:
+                    if (stat.S_ISREG(st.st_mode) and st.st_size == 0
+                            and st.st_dev == fst.st_dev and st.st_ino == fst.st_ino):
                         os.unlink(str(self.path))
                 except OSError:
                     pass
