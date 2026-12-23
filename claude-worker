@@ -134,7 +134,7 @@ TOKEN_PATTERNS = [
 REQUIRED_CLI_FLAGS = [
     "--print", "--output-format", "--resume", "--tools", "--permission-prompts",
     "--strict-mcp-config", "--permission-mode", "--effort", "--no-session-persistence",
-    "--settings", "--include-partial-messages",
+    "--settings", "--include-partial-messages", "--add-dir",
 ]
 
 
@@ -569,6 +569,28 @@ def validate_cwd(cwd, cfg):
     raise WorkerError("CWD_NOT_ALLOWED", f"cwd {rp} is outside allowed_roots {roots}")
 
 
+def validate_add_dirs(add_dirs, cwd, cfg):
+    """Validate --add-dir entries (realpath + allowed_roots), dedupe, skip cwd."""
+    out = []
+    seen = set()
+    if cwd:
+        seen.add(os.path.realpath(cwd))
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
+    for item in (add_dirs or []):
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            raise WorkerError("INVALID_CWD", f"invalid --add-dir value: {item!r}")
+        rp = os.path.realpath(os.path.expanduser(item))
+        if not os.path.isdir(rp):
+            raise WorkerError("INVALID_CWD", f"--add-dir is not a directory: {rp}")
+        if not any(rp == root or rp.startswith(root + os.sep) for root in roots):
+            raise WorkerError("CWD_NOT_ALLOWED", f"--add-dir {rp} is outside allowed_roots {roots}")
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append(rp)
+    return out
+
+
 # ---------------------------------------------------------------- redaction / guard
 
 def _secret_values():
@@ -744,6 +766,30 @@ def cmd_guard():
 
 
 # ---------------------------------------------------------------- locks
+
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+        _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+    except Exception:
+        _LIBC = None
+else:
+    _LIBC = None
+
+
+def _preexec_pdeathsig():
+    """Child pre-exec hook: ask the kernel to SIGTERM the child if wrapper dies.
+
+    Runs in the forked child before exec and before any threads exist in the
+    child; start_new_session (setsid) is orthogonal and still applied by Popen.
+    Non-Linux platforms degrade gracefully (_LIBC is None -> preexec_fn=None).
+    """
+    if _LIBC is not None:
+        try:
+            _LIBC.prctl(1, int(signal.SIGTERM))  # PR_SET_PDEATHSIG = 1
+        except Exception:
+            pass
+
 
 def _try_flock(path, holder=None, code="SESSION_BUSY", what=None):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -927,7 +973,7 @@ def load_session_meta(sid):
     return None
 
 
-def save_session_meta(sid, original_cwd, model=None, call_id=None):
+def save_session_meta(sid, original_cwd, model=None, call_id=None, add_dirs=None):
     if not sid:
         return
     ensure_dirs()
@@ -942,6 +988,8 @@ def save_session_meta(sid, original_cwd, model=None, call_id=None):
     call_ids = list(existing.get("call_ids") or [])
     if call_id and call_id not in call_ids:
         call_ids.append(call_id)
+    if add_dirs is None:
+        add_dirs = existing.get("add_dirs") or []
     meta = {
         "session_id": sid,
         "original_cwd": existing.get("original_cwd") or original_cwd,
@@ -949,6 +997,7 @@ def save_session_meta(sid, original_cwd, model=None, call_id=None):
         "updated": iso_now(),
         "model": model or existing.get("model"),
         "call_ids": call_ids,
+        "add_dirs": list(add_dirs),
     }
     fd, tmp = tempfile.mkstemp(prefix=".meta-", dir=str(d))
     try:
@@ -1363,7 +1412,8 @@ def render_html(meta_rows, items, cfg):
 
 # ---------------------------------------------------------------- invocation
 
-def build_cmd(binary, task, cfg, readonly, resume_sid=None, model=None, effort=None, budget=None):
+def build_cmd(binary, task, cfg, readonly, resume_sid=None, model=None, effort=None, budget=None,
+              add_dirs=None):
     cmd = [binary, "-p", task,
            "--output-format", "stream-json",
            "--verbose",
@@ -1383,6 +1433,9 @@ def build_cmd(binary, task, cfg, readonly, resume_sid=None, model=None, effort=N
         cmd += ["--effort", effort]
     if budget:
         cmd += ["--max-budget-usd", str(budget)]
+    # Variadic option: keep it last so it consumes only directory paths.
+    if add_dirs:
+        cmd += ["--add-dir"] + list(add_dirs)
     return cmd
 
 
@@ -1397,6 +1450,7 @@ def make_payload(**over):
         "call_id": None,
         "cwd": None,
         "original_cwd": None,
+        "add_dirs": [],
         "resumed": False,
         "resume_of": None,
         "model": None,
@@ -1496,6 +1550,16 @@ def do_call(args, cfg, task, resume_sid=None):
         cwd = validate_cwd(explicit_cwd, cfg)
         original_cwd = cwd
 
+    explicit_add_dirs = getattr(args, "add_dirs", None) or []
+    if explicit_add_dirs:
+        add_dirs = validate_add_dirs(explicit_add_dirs, cwd, cfg)
+    elif resume_sid:
+        meta = load_session_meta(resume_sid) or {}
+        saved_add_dirs = meta.get("add_dirs") or []
+        add_dirs = validate_add_dirs(saved_add_dirs, cwd, cfg) if isinstance(saved_add_dirs, list) and saved_add_dirs else []
+    else:
+        add_dirs = []
+
     readonly = not bool(getattr(args, "write", False))
     if not readonly:
         if cfg.get("allow_write") is not True:
@@ -1555,11 +1619,12 @@ def do_call(args, cfg, task, resume_sid=None):
         prune_storage(cfg, current_sid=resume_sid)
 
         cmd = build_cmd(binary, task, cfg, readonly, resume_sid=resume_sid,
-                        model=model, effort=effort, budget=budget)
+                        model=model, effort=effort, budget=budget, add_dirs=add_dirs)
         t_run_start = time.monotonic()
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True)
+                                start_new_session=True,
+                                preexec_fn=_preexec_pdeathsig if _LIBC is not None else None)
 
         q = queue.Queue(maxsize=512)
         stderr_chunks = []
@@ -1619,6 +1684,7 @@ def do_call(args, cfg, task, resume_sid=None):
         num_turns = None
         saw_result = False
         last_progress = time.monotonic()
+        pending_tools = set()
 
         def handle_msg(msg):
             nonlocal sid, actual_sid, model_seen, result_text, is_error, usage, total_cost, num_turns, saw_result
@@ -1650,7 +1716,26 @@ def do_call(args, cfg, task, resume_sid=None):
                     pass
             if msg.get("type") == "system" and msg.get("subtype") == "init":
                 model_seen = msg.get("model") or model_seen
-            if msg.get("type") == "result":
+            mtype = msg.get("type")
+            if mtype == "assistant":
+                content = (msg.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "tool_use":
+                            tid = b.get("id")
+                            if isinstance(tid, str) and tid:
+                                pending_tools.add(tid)
+            elif mtype == "user":
+                content = (msg.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            tid = b.get("tool_use_id")
+                            if isinstance(tid, str) and tid:
+                                pending_tools.discard(tid)
+                            else:
+                                pending_tools.clear()  # fallback: never hang forever
+            if mtype == "result":
                 saw_result = True
                 r = msg.get("result")
                 if isinstance(r, str):
@@ -1676,11 +1761,15 @@ def do_call(args, cfg, task, resume_sid=None):
             if now - t_run_start >= total_timeout:
                 timeout_reason = "total"
                 break
-            if now - last_progress >= stall_timeout:
+            if not pending_tools and now - last_progress >= stall_timeout:
                 timeout_reason = "stall"
                 break
-            wait = min(total_timeout - (now - t_run_start),
-                       stall_timeout - (now - last_progress), 0.5)
+            total_rem = total_timeout - (now - t_run_start)
+            if pending_tools:
+                # tool execution in progress: silence is expected; total timeout still applies
+                wait = min(total_rem, 0.5)
+            else:
+                wait = min(total_rem, stall_timeout - (now - last_progress), 0.5)
             try:
                 kind, payload = q.get(timeout=max(0.05, wait))
             except queue.Empty:
@@ -1758,6 +1847,7 @@ def do_call(args, cfg, task, resume_sid=None):
             ("调用方", caller),
             ("工作目录", cwd),
             ("原始工作目录", original_cwd),
+            ("附加目录", ", ".join(add_dirs) if add_dirs else "-"),
             ("模式", "只读" if readonly else "可写"),
             ("续聊会话", resume_sid or "-"),
             ("会话ID", effective_sid or "未知"),
@@ -1789,7 +1879,8 @@ def do_call(args, cfg, task, resume_sid=None):
 
         if effective_sid:
             try:
-                save_session_meta(effective_sid, original_cwd, model=model_seen or model, call_id=call_id)
+                save_session_meta(effective_sid, original_cwd, model=model_seen or model,
+                                  call_id=call_id, add_dirs=add_dirs)
             except Exception as e:
                 audit_warnings.append(f"session meta write failed: {e}")
 
@@ -1806,6 +1897,7 @@ def do_call(args, cfg, task, resume_sid=None):
             call_id=call_id,
             cwd=cwd,
             original_cwd=original_cwd,
+            add_dirs=add_dirs,
             resumed=bool(resume_sid),
             resume_of=resume_sid,
             model=model_seen or model,
@@ -1829,6 +1921,7 @@ def do_call(args, cfg, task, resume_sid=None):
             "caller": caller,
             "cwd": cwd,
             "original_cwd": original_cwd,
+            "add_dirs": add_dirs,
             "mode": "readonly" if readonly else "write",
             "task": truncate_text(redact_text(str(task)), 200),
             "resume_of": resume_sid,
@@ -2308,6 +2401,9 @@ class WorkerArgumentParser(argparse.ArgumentParser):
 
 def add_common_call_args(p):
     p.add_argument("--cwd", default=None)
+    p.add_argument("--add-dir", dest="add_dirs", action="append", default=[],
+                   metavar="DIR",
+                   help="additional readable directory (repeatable; validated against allowed_roots)")
     p.add_argument("--write", action="store_true")
     p.add_argument("--model", default=None)
     p.add_argument("--effort", default=None)
