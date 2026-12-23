@@ -73,7 +73,7 @@ description: Delegate self-contained read-only analysis tasks (large source/conf
 ```
 
 - `doctor`：合法配置下普通 `doctor` 默认包含一次最小真实模型探针（会发起真实模型请求）；`--no-probe` 仅做离线检查（Python、配置、二进制 `--version`/`--help`、目录、Skill/Codex 元数据、状态权限），不发起模型请求。配置存在但无效（含非 UTF-8 配置文件）时 `doctor` 会报 `config FAIL` 并跳过模型探针（`probe: skipped: invalid config`），且不会启动任何 Claude CLI 子进程或修改状态目录；`allowed_roots` 指向不存在路径或普通文件时 `allowed_roots FAIL`、跳过探针（`probe: skipped: invalid allowed_roots`）且不创建/修改状态目录；配置文件缺失时按默认配置继续（会注明 `not found; using defaults`）。CLI 参数非法（如 `--timeout -1`）返回 `INVALID_ARGS`。
-- `list` / `show` 查询不触发模型请求。审计 JSONL 按物理行严格 UTF-8 读取，支持任务、caller、结果中的 U+2028/U+2029/U+0085 等 Unicode 字符；非法 UTF-8 或孤立代理码记录会被跳过并给出诊断，不会破坏 JSON 输出或静默替换。`show` 优先按 call_id 关联任务与结果，历史事件需通过 session meta.call_ids 与事件边界验证；结果缺失、无效（`result` 字段缺失或显式 null 不再显示为字符串 `"null"`）、记录损坏、session_id 矛盾或无法可靠关联时会明确标注“结果缺失/结果无效/关联不确定/无法确认归属”。遇到这些标记或 stderr 的 `audit warning`（包括审计文件末尾缺少换行/截断残片修复）时，主 Agent 必须如实说明，不能盲目引用归属不确定的结果作为证据。
+- `list` / `show` 查询不触发模型请求。审计 JSONL 按物理行严格 UTF-8 读取，支持任务、caller、结果中的 U+2028/U+2029/U+0085 等 Unicode 字符；非法 UTF-8 或孤立代理码记录会被跳过并给出诊断，不会破坏 JSON 输出或静默替换。`show` 按 call_id（含同一事件段 init 的 call_id 继承）关联任务与结果，并统一校验当前会话、meta、calls、init、result 的 session_id（含 sessionId 别名）和 call_id 一致性；历史无 call_id 事件必须有匹配的 session meta.call_ids、init 事件边界和完整结果元数据才会匹配，缺少关键证据时一律标为不确定。`sessions/<sid>.json` 内部 session_id 矛盾或损坏时，resume 会直接报 `AUDIT_ERROR` 拒绝，不会使用错误 cwd/add_dirs 或覆盖元数据。结果缺失、无效（`result` 字段缺失或显式 null 不再显示为字符串 `"null"`）、记录损坏、身份矛盾或无法可靠关联时会明确标注“结果缺失/结果无效/关联不确定/无法确认归属”。遇到这些标记或 stderr 的 `audit warning`（包括 LF/CRLF/纯 CR 审计文件末尾缺少换行/截断残片修复、events 锁失败）时，主 Agent 必须如实说明，不能盲目引用归属不确定的结果作为证据。
 
 实际支持的参数（完整列表见 `claude-worker run --help`）：
 

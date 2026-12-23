@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.6**（2026-12-24 工程化升级 + 验收补丁 + Unicode 审计、追加边界与 doctor 校验修复，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.7**（2026-12-24 工程化升级 + 验收补丁 + 会话身份、事件关联与追加换行修复，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -91,8 +91,9 @@ claude-worker doctor --json
 - `--clear-add-dirs`：`resume` 时清除继承的 `add_dirs`（不能与 `--add-dir` 同时使用）。
 - `--dry-run`：只做参数/目录/配置/权限/二进制等预检并输出计划（`dry_run: true`、`would_run`、`state`），不启动 Worker、不发起模型请求、不写审计记录、不创建状态目录。状态预检与正常执行共享规则：检查 `STATE_DIR` 与必要子目录（`events`/`transcripts`/`sessions`/`locks`/`slots`）以及固定审计文件（`calls.jsonl`、`calls.jsonl.1`）的结构、属主与类型；缺失目录允许（dry-run 不创建，正常执行创建并收紧为 700），仅权限过宽作为 warning 列入 `state.permission_problems` 并允许通过，普通文件占位/符号链接/非本人所有等结构性问题是致命 `AUDIT_ERROR`。
 - **JSONL 审计与 Unicode 兼容**：`calls.jsonl` 与 `events/<sid>.jsonl` 按物理行（LF/CRLF/CR）读取，不使用会拆分 U+2028、U+2029、U+0085 等 Unicode 行分隔符的 `splitlines()`；每行严格按 UTF-8 解码，非法 UTF-8 字节和孤立代理码（如 `\ud800`、`\udc80`）会被判为损坏记录并给出诊断，不会被替换字符静默接受；任务、caller、结果、路径中的合法 Unicode、中文、Emoji、反斜杠转义、换行/制表符完整保留，历史文件无需迁移或重写。模型实时输出中的孤立代理码会被替换为 U+FFFD 并记录 `audit warning`，stdout 始终输出严格合法的 UTF-8 JSON。
-- **JSONL 追加边界安全**：`calls.jsonl` 与 events 在持锁追加前检查末尾换行；若已有文件末尾缺少换行，会先补一个换行分隔符再追加新记录，历史合法记录不丢失；若末尾是截断/非法残片，则保留残片原字节作为独立行并在其后再追加，新记录独立可读。任何边界修复或截断残片都会通过 stderr `audit warning`、返回 JSON 的 `audit_ok:false` / `audit_error` 及 `calls.jsonl` 的 `audit_warnings` 明确报告，不再静默返回 `audit_ok=true`。
-- **`show` 的任务-结果关联**：新写入的事件带有 `_claude_worker_call_id` 关联字段；`show` 优先按该字段把调用记录与 `result` 事件对应，并校验事件 `session_id` 与当前会话/调用记录一致，矛盾时拒绝关联并标为不确定。历史 events 缺少该字段时，必须同时满足：session meta 存在且 `call_ids` 与 calls 索引顺序完全一致（索引完整性）、init 事件边界数等于调用数、每条结果通过 `result_chars`/`is_error`/`ok`/cwd/session_id 校验，才会建立对应；否则标记“关联不确定”并保留全部未归属结果，禁止在双侧缺失不同调用但数量、长度、cwd 相同时猜测配对。结果缺失时明确显示“结果缺失”。`result` 事件缺少 `result` 属性或显式 `null`（非错误事件）会被视为无效结果（不伪造字符串 `"null"`），与正常字符串结果、合法错误事件（`is_error:true`，无文本时明确显示错误事件占位）区分处理，并在 `invalid_results` / `diagnostics` 中记录。`show --json` 保留 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results` 原有字段，并增加 `call_results`、`unassigned_results`、可选 `invalid_results` 及（有诊断时）`diagnostics`；`show --text` 单独展示未归属结果并注明归属不确定。
+- **JSONL 追加边界安全**：`calls.jsonl` 与 events 在持锁追加前检查末尾换行；若已有文件末尾缺少换行，会先补一个与已有风格一致的分隔符（LF、CRLF 或纯 CR）再追加新记录，历史合法记录不丢失；若末尾是截断/非法残片，则保留残片原字节作为独立行并在其后再追加，新记录独立可读；纯 CR/CRLF 合法结尾不会被误报为截断。任何边界修复或截断残片都会通过 stderr `audit warning`、返回 JSON 的 `audit_ok:false` / `audit_error` 及 `calls.jsonl` 的 `audit_warnings` 明确报告，不再静默返回 `audit_ok=true`。events 文件锁获取失败时会中止边界检查/修复并记录 `events writer error`，不会在未持锁情况下继续修改文件。
+- **`show` 的任务-结果关联与统一身份校验**：当前会话、session meta、calls 记录、init 事件、result 事件统一校验 `session_id`（含 `sessionId` 别名，二者同时出现且矛盾则拒绝）和 call_id 矛盾。事件 `_claude_worker_call_id` 优先按 result 自身 call_id 匹配；若 init 事件带 call_id 而 result 缺少 call_id，则继承同一事件段 init 的 call_id（不按数组位置猜测）；init 与 result 的 call_id 矛盾、同一调用重复结果、event/call session_id 矛盾均拒绝关联并标为不确定，诊断指向对应物理行（events 行、calls.jsonl 行或 meta 文件）。历史 events 完全缺少 call_id 时，最低可靠证据为：session meta 存在且 `call_ids` 与 calls 索引顺序完全一致、init 事件边界数与调用数一致、每条结果同时具备匹配的 `result_chars`/`is_error`/`ok`/cwd，且 init/result/call 的 `session_id` 一致；任一字段缺失或不匹配、仅有单调用单结果但无 init 边界或无 meta.call_ids，均返回 `uncertain` 并保留 `unassigned_results`，不按数量/长度/cwd/session_id 猜测配对。`result` 事件缺少 `result` 属性或显式 `null`（非错误事件）仍视为无效结果（不伪造字符串 `"null"`），正常字符串结果和合法错误事件（`is_error:true`，无文本时显示错误事件占位）区分处理，并记录在 `invalid_results` / `diagnostics`。`show --json` 保留 `session_id`、`meta`、`calls`、`transcripts`、`events`、`results` 原有字段，并增加 `call_results`、`unassigned_results`、可选 `invalid_results` 及（有诊断时）`diagnostics`；`show --text` 单独展示未归属结果并注明归属不确定。
+- **会话元数据身份安全**：`sessions/<sid>.json` 必须为普通文件、有效 UTF-8 JSON，若包含 `session_id` 则必须等于请求的 `<sid>`，且 `original_cwd` 必须有效。身份矛盾/损坏/symlink 的元数据在 `resume`/`run --resume` 时明确返回 `AUDIT_ERROR`（退出码 2），不启动子进程、不使用其中的错误 cwd/add_dirs、不创建/重写元数据；`save_session_meta` 拒绝覆盖矛盾/无效元数据；`show` 不展示矛盾元数据，报告 `session_meta_invalid` 诊断并将结果关联标为不确定。
 - **损坏 JSONL 诊断**：损坏、截断、非法 UTF-8、孤立代理码或非对象记录会被单独跳过，其他合法记录继续可用；stderr 输出 `audit warning`，JSON 模式额外在 `diagnostics` 字段给出文件路径、物理行号和异常类型，不回显损坏行内容；`list`/`show` 的 stdout 仍保持单个合法 UTF-8 JSON。
 - **`doctor` 行为**：合法配置下不带 `--no-probe` 时包含一次最小真实模型探针；`--no-probe` 只执行离线检查，不发起模型请求。配置存在但解析/校验失败（包括非 UTF-8 配置文件）时：`config` 为 `FAIL`、`overall=FAIL`、退出码 1，`probe` 显示 `skipped: invalid config`，不执行任何 Claude CLI 子进程（含 `--version`/`--help`/探针），也不创建、修改或收紧状态目录；Python、Skill 格式/一致性、Codex 元数据等独立检查仍会执行。`allowed_roots` 中任一路径不存在或不是目录（普通文件/失效路径）时：`allowed_roots` 为 `FAIL`、`overall=FAIL`，`state_permissions` 跳过（无状态写入），`probe` 显示 `skipped: invalid allowed_roots`，不启动任何探针（离线 `--version`/`--help` 检查仍可执行）。配置文件不存在时按内置默认配置继续（`config` 检查注明 `not found; using defaults`，默认根 `~` 存在时正常执行探针）。
 - **同步阻塞与宿主命令超时**：`run`/`resume` 是同步阻塞调用，最坏耗时约为 `queue_timeout_s + total_timeout_s`（默认 300 + 900 = 1200 s）。调用方必须把宿主命令超时设得比 `--timeout` 更大并留出排队余量：例如 `--timeout 600` 时宿主超时至少设为 900000 ms（15 分钟）；或者改为后台执行后定时用 `show`/`list` 轮询。被宿主超时杀掉的调用会在审计里留下 `INTERRUPTED` 记录，可用 `show` / `list --status failed` 排查。
@@ -315,7 +316,7 @@ EOF
 python3 -m unittest tests.test_claude_worker -v
 ```
 
-离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 75 项）覆盖配置严格校验与非 UTF-8/数值溢出/非有限值、护栏、续聊目录恢复、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符与严格 UTF-8/孤立代理码容错、缺失末尾换行与截断残片安全追加、任务-结果 call_id 关联与 session meta.call_ids 完整性校验、缺失/损坏/截断/错序/重复/历史兼容、result 属性缺失/null/错误事件语义、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置与非 UTF-8 配置跳过探针/非法 allowed_roots 跳过探针与状态修改/状态无副作用等；不产生真实模型请求。
+离线测试（stdlib unittest + `tests/fake_claude.py` 测试替身，共 82 项）覆盖配置严格校验与非 UTF-8/数值溢出/非有限值、护栏、续聊目录恢复、session meta 身份矛盾与拒绝覆盖、session 一致性、并发/队列、超时/心跳、信号清理、审计权限/修剪/轮转、JSONL Unicode 行分隔符与严格 UTF-8/孤立代理码容错、LF/CRLF/纯 CR 换行与缺失换行/截断残片安全追加、events 文件锁失败 fail-closed、任务-结果 call_id/init call_id 继承关联与 session meta.call_ids 完整性校验、身份矛盾物理行诊断、缺失/损坏/截断/错序/重复/混合新旧/历史最小证据兼容、result 属性缺失/null/错误事件语义、审计损坏诊断、dry-run 状态目录结构与权限分类、HTML 转义与脱敏、list/show、doctor 参数/超时/非法配置与非 UTF-8 配置跳过探针/非法 allowed_roots 跳过探针与状态修改/状态无副作用等；不产生真实模型请求。
 
 ## License
 

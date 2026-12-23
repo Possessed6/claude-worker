@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.2.7 — 2026-12-24
+- Stability fixes from v1.2.6 acceptance:
+  - Unified session identity validation (`inspect_session_meta` / `require_valid_session_meta`):
+    `sessions/<sid>.json` must be a regular valid UTF-8 JSON file whose internal
+    `session_id` (if present) equals `<sid>` and whose `original_cwd` is valid.
+    `resume` / `run --resume` reject contradictory/corrupt metadata with
+    `AUDIT_ERROR` before using cwd/add_dirs, starting subprocesses, or rewriting
+    metadata; `save_session_meta` refuses to overwrite invalid metadata; `show`
+    hides invalid meta, emits `session_meta_invalid`, and marks result association
+    uncertain.
+  - Unified event/call/meta identity and `session_id`/`sessionId` alias checks across
+    init, result, and calls records, with diagnostics pointing to the actual
+    physical line in events.jsonl, calls.jsonl, or the meta file. Contradictory
+    `session_id`, alias conflicts, missing/wrong call record identity, and
+    call_id conflicts in a segment are rejected instead of silently matched.
+  - Init-event call_id identity is now used for results lacking call_id in the same
+    segment (no positional indexing); result/init call_id conflicts are diagnosed
+    at both lines. Mixed new/old segments with contradictory init call_id positions
+    no longer use positional legacy mapping.
+  - Removed the single call/result no-init/no-meta fallback: historical events
+    without call_id now require session meta `call_ids` matching the calls index,
+    init boundaries matching call count, and complete `result_chars`/`is_error`/
+    `ok`/cwd/session_id evidence; otherwise results stay `uncertain` and in
+    `unassigned_results`. This resolves the README-vs-behavior contradiction and
+    tightens the legacy single-pair test expectation from matched to uncertain.
+  - Newline-style-aware JSONL append boundary handling for LF, CRLF, and pure CR:
+    pure CR/CRLF terminated files no longer produce false truncated warnings and
+    new records/event lines use the existing newline style. EventWriter now fails
+    closed if the events file `flock(LOCK_EX)` fails (no boundary repair or write,
+    `last_error` recorded) instead of silently ignoring lock errors.
+- Tests: 82 offline tests (new: session meta identity contradiction + show/save
+  refusal, init call_id inheritance with scrambled segments and conflicts, identity
+  physical-line diagnostics + sessionId alias + call identity conflict, legacy
+  minimum-evidence matrix, pure CR/CRLF append without false warnings, EventWriter
+  flock failure fail-closed).
+
 ## v1.2.6 — 2026-12-24
 - Stability fixes from v1.2.5 acceptance:
   - Legacy task/result alignment now requires session meta `call_ids` to match the
