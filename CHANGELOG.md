@@ -2,6 +2,7 @@
 
 ## v1.2.1 后续更新（版本号未 bump）— 2026-12-23
 - `--add-dir DIR`（可重复）：跨目录只读，realpath + allowed_roots 校验，去重/忽略 cwd；
+  转发到 Claude CLI（命令行末尾以单次 `--add-dir dir1 dir2...` 传递）；
   写入 payload/calls.jsonl/sessions meta/HTML；resume 自动恢复并重新校验，显式覆盖；
   guard 仍拦截 deny_paths/deny_name_globs；REQUIRED_CLI_FLAGS 加入 `--add-dir`。
 - 同步阻塞说明（SKILL/README：最坏 queue+total，宿主超时要留余量 / 后台轮询 / INTERRUPTED 排查）；
