@@ -155,6 +155,8 @@ claude-worker run --cwd /mnt/sdb/mhr23/hy2foam_transpiration/mhr_cases/4.2Ma_con
   "只读对比算例配置与 hyStrath 求解器源码中的对应设置，输出文件路径:行号证据与差异。"
 ```
 
+任务说明里要写清**目录结构和范围**（几行即可，不要贴完整递归目录树）：`--cwd` / `--add-dir` 各自的角色与关键子目录、唯一权威路径、需要忽略的副本/编译产物/其他算例。例如：`--cwd` 是本任务算例（`0/`、`constant/`、`system/`）；`--add-dir` 是求解器源码（只看 `src/` 与 `applications/solvers/hy2Foam/`，`platforms/` 编译产物不看）；权威来源为某路径；存在同名旧副本/归档时列出并忽略；只允许在以上目录内查询。若主 Agent 自己不确定结构，先自己做一次廉价只读查看（`ls` / `find -maxdepth 2` / 小范围 Glob）再派任务；并要求 Worker 报告实际使用的路径、发现与说明不符或存在多个候选时明确指出。续聊切换算例/目录时要显式传 `--cwd` / `--add-dir`。
+
 ## 7. 续聊
 
 ```bash
