@@ -4878,11 +4878,6 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
                     a["rule_superseded"] = True
                     a["rule_superseded_at"] = now_iso
                     a["rule_superseded_by_generation"] = gen
-            # New rule generation: previous observations are stale until observed again.
-            _monitor_rebuild_metrics_view({**state, "rules": info,
-                                           "rules_generation": gen})
-        elif state.get("rules") != info:
-            pass
         state["rules"] = info
         state["rule_metric_names"] = rule_names
         state["rules_generation"] = gen
@@ -5468,7 +5463,12 @@ def _monitor_rebuild_metrics_view(state):
                 if rules_ok and stat.get("last_rule_generation") == rules_gen:
                     current[name] = stat
                 else:
-                    stale_rules.setdefault(src, {})[name] = stat
+                    stale_rules.setdefault(src, {}).setdefault(name, []).append({
+                        "generation": fs_gen,
+                        "rule_generation": stat.get("last_rule_generation"),
+                        "rule_version": stat.get("rule_version"),
+                        "stats": stat,
+                    })
             else:
                 current[name] = stat
         by_source[src] = {"generation": fs_gen, "metrics": current}
@@ -6746,14 +6746,147 @@ def _monitor_effective_status(state, alive):
     return status
 
 
+
+def _monitor_advance_due(prev_due, interval, now):
+    """Advance a periodic deadline on a grid without catch-up bursts."""
+    try:
+        interval = float(interval)
+    except (TypeError, ValueError):
+        interval = 1.0
+    if interval <= 0:
+        interval = 1.0
+    if prev_due is None:
+        return now + interval
+    prev_due = float(prev_due)
+    if prev_due > now:
+        return prev_due
+    missed = int(math.floor((now - prev_due) / interval)) + 1
+    nxt = prev_due + missed * interval
+    if nxt <= now:
+        nxt += interval
+    return nxt
+
+
+def _monitor_recompute_source_views(state):
+    spec = state.get("spec") or {}
+    sources = list(spec.get("logs") or [])
+    files = state.get("files") or {}
+    auth = state.get("authorization") or {}
+    auth_sources = auth.get("sources") or {}
+    cwd_ok = (auth.get("ok") is not False) and ((auth.get("cwd") or {}).get("ok", True))
+    source_states = {}
+    ended = []
+    not_ended = []
+    for p in sources:
+        fs = files.get(p) or {}
+        gen = int(fs.get("generation", 0))
+        end_ok = bool(fs.get("end_seen")) and fs.get("end_generation") == gen
+        src_auth = auth_sources.get(p, {"ok": True})
+        auth_ok = bool(src_auth.get("ok", True)) and bool(cwd_ok)
+        info = {
+            "source": p, "generation": gen, "exists": bool(fs.get("exists")),
+            "physical_time": fs.get("physical_time"),
+            "iteration": fs.get("iteration"), "phase": fs.get("phase"),
+            "end_seen": end_ok, "end_line": fs.get("end_line") if end_ok else None,
+            "end_offset": fs.get("end_offset") if end_ok else None,
+            "end_generation": fs.get("end_generation") if end_ok else None,
+            "end_invalidated": bool(fs.get("end_invalidated")),
+            "post_end_fatal": bool(fs.get("post_end_fatal")),
+            "offset": fs.get("offset"), "line": fs.get("line"),
+            "tail_pending": bool(fs.get("partial_b64")),
+            "authorization_ok": auth_ok,
+            "authorization_error": (None if auth_ok else
+                                    (src_auth.get("error") if not src_auth.get("ok", True)
+                                     else (auth.get("cwd") or {}).get("error"))),
+            "rotations": fs.get("rotations", 0), "truncations": fs.get("truncations", 0),
+            "rewrites": fs.get("rewrites", 0),
+            "time_rollbacks": fs.get("time_rollbacks", 0),
+        }
+        source_states[p] = info
+        if end_ok:
+            ended.append({"source": p, "generation": gen,
+                          "line": fs.get("end_line"), "offset": fs.get("end_offset")})
+        else:
+            not_ended.append(p)
+    state["source_states"] = source_states
+    state["end_sources"] = ended
+    state["sources_not_ended"] = not_ended
+    state["end_seen"] = bool(sources) and len(not_ended) == 0
+    if len(sources) == 1:
+        fs = files.get(sources[0]) or {}
+        state["physical_time"] = fs.get("physical_time")
+        state["iteration"] = fs.get("iteration")
+        state["phase"] = fs.get("phase")
+        state["end_source"] = sources[0] if state["end_seen"] else None
+        state["end_line"] = fs.get("end_line") if state["end_seen"] else None
+    else:
+        times = [source_states[p]["physical_time"] for p in sources
+                 if source_states[p]["physical_time"] is not None]
+        iters = [source_states[p]["iteration"] for p in sources
+                 if source_states[p]["iteration"] is not None]
+        phases = [source_states[p]["phase"] for p in sources
+                  if source_states[p]["phase"] is not None]
+        state["physical_time"] = times[-1] if times else None
+        state["iteration"] = iters[-1] if iters else None
+        state["phase"] = phases[-1] if phases else None
+        if len(ended) == 1:
+            state["end_source"] = ended[0]["source"]
+            state["end_line"] = ended[0]["line"]
+        elif ended:
+            state["end_source"] = "all"
+            state["end_line"] = None
+        else:
+            state["end_source"] = None
+            state["end_line"] = None
+    return state
+
+
+def _monitor_unresolved_tail_gap(gap):
+    if not isinstance(gap, dict):
+        return False
+    if gap.get("tail_recoverable") is False:
+        return True
+    if gap.get("kind") in ("drain_incomplete",):
+        return True
+    if gap.get("credibility") in ("tail_unavailable_unknown_bytes",
+                                  "tail_partially_unreadable"):
+        return True
+    return False
+
+
 def _monitor_update_derived(state, alive=True, now=None):
     now = now if now is not None else _monitor_now()
+    _monitor_rebuild_metrics_view(state)
+    _monitor_recompute_source_views(state)
+    spec = state.get("spec") or {}
     files = state.get("files") or {}
-    missing = [p for p, fs in files.items() if not fs.get("exists")]
-    read_errors = sum(int(fs.get("read_errors", 0)) for fs in files.values())
+    auth = state.get("authorization") or {}
+    auth_sources = auth.get("sources") or {}
+    cwd_res = auth.get("cwd") or {}
+    cwd_ok = ((auth.get("ok") is not False) and cwd_res.get("ok", True)
+              and not auth.get("config_error"))
+    configured = list(spec.get("logs") or [])
+    denied_sources = []
+    for p in configured:
+        sa = auth_sources.get(p, {"ok": True})
+        if cwd_ok is False or not sa.get("ok", True):
+            denied_sources.append({
+                "path": p,
+                "code": sa.get("code") if not sa.get("ok", True) else cwd_res.get("code") or "CWD_NOT_ALLOWED",
+                "error": sa.get("error") if not sa.get("ok", True) else cwd_res.get("error"),
+            })
+    missing = [p for p in configured
+               if not (files.get(p) or {}).get("exists")
+               and p not in {d["path"] for d in denied_sources}]
+    read_errors = sum(int((files.get(p) or {}).get("read_errors", 0)) for p in configured)
     recognized = int(state.get("recognized_lines_total", 0))
     lines_total = int(state.get("lines_read_total", 0))
-    if files and len(missing) == len(files) and lines_total == 0:
+    if not cwd_ok or auth.get("config_error"):
+        data_status = "unauthorized"
+    elif denied_sources:
+        data_status = "partial" if any((files.get(p) or {}).get("exists") for p in configured
+                                       if p not in {d["path"] for d in denied_sources}) else "unauthorized"
+    elif configured and len(missing) == len(configured) and lines_total == 0:
         data_status = "missing"
     elif missing:
         data_status = "partial"
@@ -6767,24 +6900,117 @@ def _monitor_update_derived(state, alive=True, now=None):
         sim_status = "finished"
     elif state.get("pid_exited"):
         sim_status = "abnormal_exit"
-    elif data_status == "missing":
+    elif data_status == "unauthorized":
         sim_status = "unknown"
-    elif lines_total == 0:
+    elif data_status == "missing" or lines_total == 0:
         sim_status = "unknown"
     else:
         sim_status = "running"
+
+    # Rules lifecycle / observation completeness.
+    rules_info = state.get("rules") or {}
+    rules_required = bool(spec.get("rules_path"))
+    rules_ok = (not rules_required) or (rules_info.get("status") == "ok")
+    rules_gen = int(state.get("rules_generation", 0))
+    if rules_ok:
+        rule_names = list(rules_info.get("rule_names") or state.get("rule_metric_names") or [])
+    else:
+        rule_names = list(rules_info.get("rule_names") or state.get("rule_metric_names") or [])
+    missing_rule_observations = []
+    stale_rule_metrics = []
+    by_source = state.get("metrics_by_source") or {}
+    for p in configured:
+        if p in {d["path"] for d in denied_sources}:
+            for rn in rule_names:
+                missing_rule_observations.append({
+                    "source": p, "generation": (files.get(p) or {}).get("generation"),
+                    "rule": rn, "reason": "source_authorization_denied"})
+            continue
+        src_view = by_source.get(p) or {}
+        cur_metrics = src_view.get("metrics") or {}
+        fs = files.get(p) or {}
+        if rules_required and not rules_ok:
+            for rn in rule_names:
+                missing_rule_observations.append({
+                    "source": p, "generation": fs.get("generation"),
+                    "rule": rn, "reason": "rules_" + str(rules_info.get("status", "invalid"))})
+            continue
+        for rn in rule_names:
+            stat = cur_metrics.get(rn)
+            if stat is None or stat.get("last_rule_generation") != rules_gen:
+                stale_list = ((state.get("stale_rule_metrics") or {})
+                              .get(p, {}).get(rn))
+                stale_stat = None
+                if isinstance(stale_list, list) and stale_list:
+                    stale_stat = stale_list[-1]
+                elif isinstance(stale_list, dict):
+                    stale_stat = {"stats": stale_list}
+                reason = "stale_rule_generation" if stale_stat is not None else "not_observed_in_current_generation"
+                missing_rule_observations.append({
+                    "source": p, "generation": fs.get("generation"),
+                    "rule": rn, "reason": reason})
+                if stale_stat is not None:
+                    stale_rule_metrics.append({
+                        "source": p, "rule": rn,
+                        "generation": fs.get("generation"),
+                        "rule_generation": stale_stat.get("rule_generation")
+                        if isinstance(stale_stat, dict) else None,
+                        "stats": stale_stat.get("stats") if isinstance(stale_stat, dict) else stale_stat})
+    if rules_required and not rules_ok and not rule_names:
+        missing_rule_observations.append({"source": None, "generation": None,
+                                          "rule": None, "reason": "rules_" +
+                                          str(rules_info.get("status", "invalid"))})
+    if not rules_ok and rules_required:
+        # Preserve any stale rule metrics found only via report views.
+        for src, md in (state.get("stale_rule_metrics") or {}).items():
+            for rn, stlist in (md or {}).items():
+                entries = stlist if isinstance(stlist, list) else [{"stats": stlist}]
+                for stobj in entries:
+                    stale_rule_metrics.append({
+                        "source": src, "rule": rn,
+                        "generation": (files.get(src) or {}).get("generation"),
+                        "rule_generation": stobj.get("rule_generation") if isinstance(stobj, dict) else None,
+                        "stats": stobj.get("stats") if isinstance(stobj, dict) and "stats" in stobj else stobj})
+    state["rules_observation"] = {
+        "required": rules_required,
+        "rules_status": rules_info.get("status") or ("unconfigured" if not rules_required else "unknown"),
+        "rules_generation": rules_gen,
+        "rules_version_id": rules_info.get("version_id"),
+        "configured_rule_names": rule_names,
+        "missing_observations": missing_rule_observations,
+        "stale_rule_metrics": stale_rule_metrics,
+        "complete": (not rules_required) or (rules_ok and not missing_rule_observations),
+    }
+    unresolved_tail = [g for g in (state.get("gaps") or [])
+                       if _monitor_unresolved_tail_gap(g)]
+    if state.get("drain_incomplete") or unresolved_tail:
+        state["coverage_credibility"] = "incomplete"
+    elif any((g or {}).get("kind") in (
+            "content_after_end", "partial_line_at_rotation",
+            "unterminated_tail_processed", "log_rewritten", "log_truncated",
+            "rotated_tail_drained", "log_rotated")
+            for g in state.get("gaps") or []):
+        state["coverage_credibility"] = "degraded"
+    else:
+        state["coverage_credibility"] = "full" if data_status == "ok" else "unknown"
+
     anomalies = state.get("anomalies") or []
-    rule_names = state.get("rule_metric_names") or []
-    missing_rules = [n for n in rule_names if n not in (state.get("metrics") or {})]
     no_metrics = not bool(state.get("metrics"))
+    rules_bad = rules_required and not rules_ok
+    missing_rule_obs = bool(missing_rule_observations)
+    coverage_bad = bool(state.get("drain_incomplete") or unresolved_tail)
     if anomalies:
         sev = max((a.get("severity") for a in anomalies),
                   key=lambda s: MONITOR_SEVERITY_RANK.get(s, 0))
-        if sev in ("normal", "note") and (data_status != "ok"
-                                           or recognized == 0 or missing_rules or no_metrics):
+        if (sev in ("normal", "note")
+                and (data_status != "ok" or recognized == 0 or no_metrics
+                     or rules_bad or missing_rule_obs or coverage_bad
+                     or (auth.get("ok") is False))):
             sev = "unknown"
     else:
-        if data_status != "ok" or recognized == 0 or missing_rules or no_metrics:
+        if (data_status != "ok" or recognized == 0 or no_metrics
+                or rules_bad or missing_rule_obs or coverage_bad
+                or (auth.get("ok") is False)):
             sev = "unknown"
         else:
             sev = "normal"
@@ -6795,6 +7021,386 @@ def _monitor_update_derived(state, alive=True, now=None):
     state["active_elapsed_s"] = round(_monitor_active_elapsed(state, now), 3)
     return state
 
+
+def _monitor_persist_out_events(root, state, out):
+    for g in out.get("gap_events") or []:
+        _monitor_append_jsonl(_monitor_events_path(root), {
+            "ts": _monitor_iso(), "monitor_id": state.get("id"),
+            "event": "gap_recorded", "gap": g})
+    seen_new = set()
+    for ev in out.get("anomaly_events") or []:
+        aid = ev.get("id")
+        if (ev.get("new") or ev.get("escalated")) and isinstance(ev.get("record"), dict):
+            key = (aid, bool(ev.get("escalated")))
+            if key in seen_new:
+                continue
+            seen_new.add(key)
+            _monitor_append_jsonl(_monitor_events_path(root), {
+                "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                "event": "anomaly_recorded", "new": bool(ev.get("new")),
+                "escalated": bool(ev.get("escalated")),
+                "anomaly": _monitor_anomaly_summary(ev["record"])})
+    for a in out.get("recovered_events") or []:
+        aid = a.get("id")
+        if aid:
+            _monitor_append_jsonl(_monitor_events_path(root), {
+                "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                "event": "anomaly_recovered", "anomaly": _monitor_anomaly_summary(a)})
+
+
+def _monitor_merge_out(dst, src):
+    for k in ("anomaly_events", "recovered_events", "gap_events"):
+        dst.setdefault(k, []).extend(src.get(k) or [])
+    for k in ("lines_processed", "bytes_processed"):
+        dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0) or 0)
+    if src.get("tail_flushed"):
+        dst["tail_flushed"] = True
+    if src.get("rewrite_detected"):
+        dst["rewrite_detected"] = True
+
+
+def _monitor_authorized_logs(state, cfg, auth, cfg_error):
+    spec = state.get("spec") or {}
+    logs = list(spec.get("logs") or [])
+    if cfg_error or cfg is None:
+        return [], {p: {"ok": False, "code": "INVALID_CONFIG",
+                        "error": "config invalid: " + str(cfg_error or "unavailable")}
+                    for p in logs}
+    cwd_res = auth.get("cwd") or {}
+    if not cwd_res.get("ok", True) or auth.get("config_error"):
+        err = cwd_res.get("error") or auth.get("config_error") or "monitor cwd denied"
+        return [], {p: {"ok": False, "code": cwd_res.get("code") or "CWD_NOT_ALLOWED",
+                        "error": err} for p in logs}
+    allowed = []
+    denied = {}
+    sauth = auth.get("sources") or {}
+    for p in logs:
+        sa = sauth.get(p, {"ok": True})
+        if sa.get("ok", True):
+            allowed.append(p)
+        else:
+            denied[p] = {"ok": False, "code": sa.get("code") or "CWD_NOT_ALLOWED",
+                         "error": sa.get("error") or "path denied"}
+    return allowed, denied
+
+
+def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=None):
+    now = now if now is not None else _monitor_now()
+    prev_sev = state.get("severity")
+    prev_data = state.get("data_status")
+    prev_sim = state.get("simulation_status")
+    first_check = int(state.get("checks", 0)) == 0
+    auth = state.get("authorization") or {"ok": True, "cwd": {"ok": True},
+                                           "sources": {}, "rules": {"ok": True},
+                                           "config_error": None}
+    cfg_error = auth.get("config_error")
+    allowed_logs, denied_logs = _monitor_authorized_logs(state, cfg, auth, cfg_error)
+    out = {"anomaly_events": [], "recovered_events": [], "gap_events": [],
+           "lines_processed": 0, "bytes_processed": 0, "backlog_bytes": 0,
+           "tail_flushed": False, "rewrite_detected": False}
+    files = state.setdefault("files", {})
+    for p, dinfo in denied_logs.items():
+        fs = files.get(p)
+        if fs is None:
+            fs = files[p] = _monitor_default_fs(p)
+        was_denied = bool(fs.get("authorization_denied"))
+        old_err = fs.get("authorization_error")
+        fs["authorization_denied"] = True
+        fs["authorization_error"] = dinfo.get("error")
+        fs["exists"] = False
+        if not was_denied or old_err != dinfo.get("error"):
+            gap = _monitor_append_gap(
+                state, p, "source_authorization_denied",
+                f"source read denied by current authorization: {dinfo.get('code')}: "
+                f"{dinfo.get('error')}",
+                code=dinfo.get("code"), error=dinfo.get("error"))
+            out["gap_events"].append(gap)
+    for p in allowed_logs:
+        fs = files.get(p)
+        if fs is None:
+            fs = files[p] = _monitor_default_fs(p)
+        if fs.get("authorization_denied"):
+            fs["authorization_denied"] = False
+            fs["authorization_error"] = None
+            gap = _monitor_append_gap(
+                state, p, "source_authorization_restored",
+                "source authorization restored; reading resumes from saved offset")
+            out["gap_events"].append(gap)
+
+    max_read = int(state["spec"].get("max_read_bytes") or MONITOR_DEFAULT_MAX_READ_BYTES)
+
+    def run_pass():
+        for p in allowed_logs:
+            res = _monitor_check_file(cfg, state, p, compiled_rules,
+                                      end_patterns, now)
+            _monitor_merge_out(out, res)
+        _monitor_recompute_source_views(state)
+        backlog = 0
+        for p in allowed_logs:
+            fs = files.get(p) or {}
+            # compute current file backlog from size/offset if stat available
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    backlog += max(0, int(st.st_size) - int(fs.get("offset", 0)))
+            except OSError:
+                pass
+        return backlog
+
+    # PID liveness must be known before deciding whether an end/exit drain is needed.
+    pid = (state.get("spec") or {}).get("pid")
+    if pid is not None and not state.get("pid_exited"):
+        if not _monitor_pid_alive(pid):
+            state["pid_exited"] = True
+            state["pid_exited_at"] = _monitor_iso(now)
+            res = _monitor_record_anomaly(
+                state, "process", 0, 0, 0, 0, "process_exit", "abnormal",
+                f"monitored pid {pid} is not running and no normal end marker was seen; "
+                "exit code is not observable from /proc",
+                "monitored process not running", key_extra=f"pid:{pid}",
+                metric="process_alive", value=0, value_raw="0", now=now,
+                extra={"pid": pid, "exit_code_observable": False})
+            out["anomaly_events"].append(res)
+            gap = _monitor_append_gap(
+                state, "process", "process_exit",
+                f"pid {pid} not running; no normal end marker; exit code unobservable",
+                pid=pid)
+            out["gap_events"].append(gap)
+
+    backlog = run_pass()
+    _monitor_update_derived(state, alive=True, now=now)
+    candidate = bool(state.get("end_seen") or state.get("pid_exited"))
+    drain_rounds = 0
+    drain_bytes = 0
+    drain_incomplete = False
+    t0 = time.monotonic()
+    if candidate:
+        while True:
+            if backlog <= 0:
+                break
+            if (drain_rounds >= MONITOR_DRAIN_MAX_ROUNDS
+                    or drain_bytes >= MONITOR_DRAIN_MAX_BYTES
+                    or time.monotonic() - t0 >= MONITOR_DRAIN_MAX_SECONDS):
+                drain_incomplete = True
+                break
+            before_lines = int(out.get("lines_processed", 0))
+            before_bytes = int(out.get("bytes_processed", 0))
+            backlog = run_pass()
+            drain_rounds += 1
+            drain_bytes += max(0, int(out.get("bytes_processed", 0)) - before_bytes)
+            if int(out.get("lines_processed", 0)) == before_lines and backlog > 0:
+                drain_incomplete = True
+                break
+        _monitor_recompute_source_views(state)
+        if not drain_incomplete and backlog <= 0:
+            for p in allowed_logs:
+                fs = files.get(p) or {}
+                if fs.get("partial_b64"):
+                    tmp_out = {"anomaly_events": [], "recovered_events": [],
+                               "gap_events": [], "lines_processed": 0,
+                               "bytes_processed": 0}
+                    _monitor_flush_unterminated_tail(
+                        cfg, state, p, fs, compiled_rules, end_patterns, now, tmp_out,
+                        evidence_path=p)
+                    _monitor_merge_out(out, tmp_out)
+            _monitor_recompute_source_views(state)
+    state["drain_rounds_last"] = drain_rounds
+    if drain_incomplete:
+        state["drain_incomplete"] = True
+        state["drain_backlog_bytes"] = backlog
+        state["backlog_bytes"] = backlog
+        if not state.get("drain_incomplete_reported") or state.get("drain_backlog_reported") != backlog:
+            gap = _monitor_append_gap(
+                state, ",".join(allowed_logs) or "monitor", "drain_incomplete",
+                f"bounded drain incomplete before terminal decision: backlog={backlog} "
+                f"bytes after {drain_rounds} rounds/{drain_bytes} bytes; coverage is "
+                "incomplete and terminal normal status cannot be claimed",
+                backlog_bytes=backlog, rounds=drain_rounds, bytes=drain_bytes,
+                max_rounds=MONITOR_DRAIN_MAX_ROUNDS,
+                max_bytes=MONITOR_DRAIN_MAX_BYTES,
+                tail_recoverable=False, credibility="bounded_drain_incomplete")
+            out["gap_events"].append(gap)
+            state["drain_incomplete_reported"] = True
+            state["drain_backlog_reported"] = backlog
+    else:
+        state["drain_incomplete"] = False
+        state["drain_backlog_bytes"] = 0
+        state["backlog_bytes"] = backlog
+        state["drain_incomplete_reported"] = False
+        state["drain_backlog_reported"] = None
+
+    state["checks"] = int(state.get("checks", 0)) + 1
+    state["last_check_lines_processed"] = int(out.get("lines_processed", 0))
+    state["last_check_bytes_processed"] = int(out.get("bytes_processed", 0))
+    if out.get("lines_processed", 0) > 0 or out.get("bytes_processed", 0) > 0:
+        state["last_growth_at"] = _monitor_iso(now)
+        state["last_growth_epoch"] = now
+        state["no_growth_checks"] = 0
+    else:
+        state["no_growth_checks"] = int(state.get("no_growth_checks", 0)) + 1
+    state["last_check_at"] = _monitor_iso(now)
+    prev_due = state.get("next_check_at")
+    interval_s = float(state["spec"].get("interval_s") or 120.0)
+    state["next_check_at"] = _monitor_advance_due(prev_due, interval_s, now)
+    if backlog > 0 and not drain_incomplete:
+        state["next_check_at"] = min(state["next_check_at"], now + min(0.2, interval_s))
+    _monitor_persist_out_events(root, state, out)
+    _monitor_update_derived(state, alive=True, now=now)
+
+    # Event dedupe for focus reporting.
+    new_ids, escalated_ids, recovered_ids = [], [], []
+    for ev in out.get("anomaly_events") or []:
+        aid = ev.get("id")
+        if ev.get("new") and aid and aid not in new_ids:
+            new_ids.append(aid)
+        if ev.get("escalated") and aid and aid not in escalated_ids:
+            escalated_ids.append(aid)
+    for a in out.get("recovered_events") or []:
+        aid = a.get("id")
+        if aid and aid not in recovered_ids:
+            recovered_ids.append(aid)
+    focus_ids = []
+    for aid in new_ids + escalated_ids + recovered_ids:
+        if aid and aid not in focus_ids:
+            focus_ids.append(aid)
+    significant_gap_kinds = {
+        "log_missing", "log_disappeared", "log_rotated", "log_truncated",
+        "time_rollback", "log_not_regular", "log_stat_error", "log_read_error",
+        "process_exit", "monitor_interrupted", "partial_line_too_long",
+        "log_rewritten", "content_after_end", "rotated_tail_unavailable",
+        "rotated_tail_incomplete", "partial_line_at_rotation",
+        "drain_incomplete", "authorization_denied", "source_authorization_denied",
+        "rules_missing", "rules_invalid", "rules_denied", "rules_unreadable",
+        "rules_changed", "rules_restored",
+    }
+    significant_gap = any((g or {}).get("kind") in significant_gap_kinds
+                          for g in (out.get("gap_events") or []))
+    changed = bool(focus_ids) or significant_gap
+    status_changed = (state.get("severity") != prev_sev or
+                      state.get("data_status") != prev_data or
+                      state.get("simulation_status") != prev_sim)
+    if first_check:
+        kind = "anomaly" if focus_ids else "initial"
+        _monitor_emit_report(cfg, root, state, kind=kind,
+                             focus_ids=focus_ids, full=True)
+    elif changed or status_changed:
+        kind = ("recovery" if (not new_ids and not escalated_ids and recovered_ids
+                               and not significant_gap)
+                else ("anomaly" if (new_ids or escalated_ids) else "status"))
+        _monitor_emit_report(cfg, root, state, kind=kind,
+                             focus_ids=focus_ids, full=True)
+
+    terminal = None
+    spec = state.get("spec") or {}
+    if state.get("end_seen"):
+        if drain_incomplete:
+            terminal = ("end_drain_incomplete", "failed")
+        else:
+            terminal = ("normal_end", "finished")
+    elif state.get("pid_exited"):
+        if drain_incomplete:
+            terminal = ("pid_exit_drain_incomplete", "failed")
+        else:
+            terminal = ("abnormal_exit", "failed")
+    elif state.get("post_end_fatal") or any(
+            (files.get(p) or {}).get("post_end_fatal") for p in spec.get("logs") or []):
+        terminal = ("fatal_after_end", "failed")
+    elif spec.get("stop_on_fatal") and any(
+            a.get("kind") == "fatal_error" and not a.get("recovered")
+            and not a.get("rule_superseded")
+            for a in state.get("anomalies") or []):
+        terminal = ("stop_on_fatal", "failed")
+    else:
+        stop_status = spec.get("stop_on_status")
+        if stop_status:
+            sev_now = state.get("severity")
+            hit = False
+            if stop_status == "unknown":
+                hit = (sev_now == "unknown")
+            elif stop_status == "normal":
+                hit = True
+            else:
+                hit = (MONITOR_SEVERITY_RANK.get(sev_now, 0) >=
+                       MONITOR_SEVERITY_RANK.get(stop_status, 0))
+            if hit:
+                terminal = (f"stop_on_status:{stop_status}", "stopped")
+        if terminal is None:
+            max_checks = spec.get("max_checks")
+            if max_checks is not None and int(state.get("checks", 0)) >= int(max_checks):
+                terminal = ("max_checks", "stopped")
+        if terminal is None:
+            dur = spec.get("duration_s")
+            if dur is not None and _monitor_active_elapsed(state, now) >= float(dur):
+                terminal = ("duration", "stopped")
+    return {"terminal": terminal, "focus_ids": focus_ids,
+            "new_ids": new_ids, "escalated_ids": escalated_ids,
+            "recovered_ids": recovered_ids, "gaps": len(out.get("gap_events") or []),
+            "drain_rounds": drain_rounds, "drain_incomplete": drain_incomplete}
+
+
+def _monitor_finalize_drain(cfg, root, state, compiled_rules, end_patterns, now=None):
+    """Bounded best-effort drain before any finalization (stop/limits/signal)."""
+    now = now if now is not None else _monitor_now()
+    auth = state.get("authorization") or {"ok": True, "cwd": {"ok": True},
+                                           "sources": {}, "rules": {"ok": True},
+                                           "config_error": None}
+    allowed, _denied = _monitor_authorized_logs(state, cfg, auth, auth.get("config_error"))
+    if not allowed:
+        return False
+    out = {"anomaly_events": [], "recovered_events": [], "gap_events": [],
+           "lines_processed": 0, "bytes_processed": 0}
+    files = state.setdefault("files", {})
+    t0 = time.monotonic()
+    rounds = 0
+    total_bytes = 0
+    incomplete = False
+    while True:
+        backlog = 0
+        before_bytes = int(out.get("bytes_processed", 0))
+        for p in allowed:
+            res = _monitor_check_file(cfg, state, p, compiled_rules, end_patterns, now)
+            _monitor_merge_out(out, res)
+            fs = files.get(p) or {}
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    backlog += max(0, int(st.st_size) - int(fs.get("offset", 0)))
+            except OSError:
+                pass
+        rounds += 1
+        total_bytes += max(0, int(out.get("bytes_processed", 0)) - before_bytes)
+        _monitor_recompute_source_views(state)
+        if backlog <= 0:
+            for p in allowed:
+                fs = files.get(p) or {}
+                if fs.get("partial_b64"):
+                    tmp_out = {"anomaly_events": [], "recovered_events": [],
+                               "gap_events": [], "lines_processed": 0,
+                               "bytes_processed": 0}
+                    _monitor_flush_unterminated_tail(
+                        cfg, state, p, fs, compiled_rules, end_patterns, now,
+                        tmp_out, evidence_path=p)
+                    _monitor_merge_out(out, tmp_out)
+            _monitor_recompute_source_views(state)
+            break
+        if (rounds >= MONITOR_DRAIN_MAX_ROUNDS
+                or total_bytes >= MONITOR_DRAIN_MAX_BYTES
+                or time.monotonic() - t0 >= MONITOR_DRAIN_MAX_SECONDS):
+            incomplete = True
+            break
+    if incomplete:
+        state["drain_incomplete"] = True
+        state["drain_backlog_bytes"] = backlog
+        gap = _monitor_append_gap(
+            state, ",".join(allowed), "drain_incomplete",
+            f"bounded pre-finalize drain incomplete: backlog={backlog} bytes after "
+            f"{rounds} rounds/{total_bytes} bytes; final report coverage is incomplete",
+            backlog_bytes=backlog, rounds=rounds, bytes=total_bytes,
+            tail_recoverable=False, credibility="bounded_drain_incomplete")
+        out["gap_events"].append(gap)
+    _monitor_persist_out_events(root, state, out)
+    _monitor_update_derived(state, alive=True, now=now)
+    return incomplete
 
 def _monitor_anomaly_summary(a):
     keep = [
@@ -7475,161 +8081,6 @@ def _monitor_model_analysis(cfg, root, state, purpose, question=None):
         state.setdefault("model_analyses", []).append(rec)
         return rec
 
-
-def _monitor_perform_check(cfg, root, state, compiled_rules, end_patterns, now=None):
-    now = now if now is not None else _monitor_now()
-    prev_sev = state.get("severity")
-    prev_data = state.get("data_status")
-    prev_sim = state.get("simulation_status")
-    prev_effective = state.get("effective_status")
-    first_check = int(state.get("checks", 0)) == 0
-    all_anom_events = []
-    all_rec_events = []
-    all_gap_events = []
-    max_backlog = 0
-    lines_delta = 0
-    bytes_delta = 0
-    for source in (state.get("spec") or {}).get("logs") or []:
-        res = _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now)
-        all_anom_events.extend(res.get("anomaly_events") or [])
-        all_rec_events.extend(res.get("recovered_events") or [])
-        all_gap_events.extend(res.get("gap_events") or [])
-        max_backlog = max(max_backlog, int(res.get("backlog_bytes") or 0))
-        lines_delta += int(res.get("lines_processed") or 0)
-        bytes_delta += int(res.get("bytes_processed") or 0)
-    state["checks"] = int(state.get("checks", 0)) + 1
-    state["last_check_lines_processed"] = lines_delta
-    state["last_check_bytes_processed"] = bytes_delta
-    if lines_delta > 0 or bytes_delta > 0:
-        state["last_growth_at"] = _monitor_iso(now)
-        state["last_growth_epoch"] = now
-        state["no_growth_checks"] = 0
-    else:
-        state["no_growth_checks"] = int(state.get("no_growth_checks", 0)) + 1
-    state["last_check_at"] = _monitor_iso(now)
-    state["next_check_at"] = now + float(state["spec"].get("interval_s") or 120.0)
-    state["backlog_bytes"] = max_backlog
-    if max_backlog > 0:
-        state["next_check_at"] = now + min(0.2, float(state["spec"].get("interval_s") or 120.0))
-
-    # Optional process liveness check (read-only, never signals the process).
-    pid = (state.get("spec") or {}).get("pid")
-    if pid is not None and not state.get("end_seen") and not state.get("pid_exited"):
-        if not _monitor_pid_alive(pid):
-            state["pid_exited"] = True
-            state["pid_exited_at"] = _monitor_iso(now)
-            res = _monitor_record_anomaly(
-                state, "process", 0, 0, 0, 0, "process_exit", "abnormal",
-                f"monitored pid {pid} is not running and no normal end marker was seen; "
-                "exit code is not observable from /proc",
-                "monitored process not running", key_extra=f"pid:{pid}",
-                metric="process_alive", value=0, value_raw="0", now=now,
-                extra={"pid": pid, "exit_code_observable": False})
-            all_anom_events.append(res)
-            gap = _monitor_append_gap(
-                state, "process", "process_exit",
-                f"pid {pid} not running; no normal end marker; exit code unobservable",
-                pid=pid)
-            all_gap_events.append(gap)
-
-    # Persist gap and anomaly evidence into append-only events.jsonl so
-    # important evidence is not lost even if in-memory lists are bounded.
-    for g in all_gap_events:
-        _monitor_append_jsonl(_monitor_events_path(root), {
-            "ts": _monitor_iso(), "monitor_id": state.get("id"),
-            "event": "gap_recorded", "gap": g})
-    # Deduplicate anomaly event outputs by anomaly id while preserving event flags.
-    new_ids, escalated_ids, recovered_ids = [], [], []
-    for ev in all_anom_events:
-        aid = ev.get("id")
-        if ev.get("new") and aid and aid not in new_ids:
-            new_ids.append(aid)
-        if ev.get("escalated") and aid and aid not in escalated_ids:
-            escalated_ids.append(aid)
-        if (ev.get("new") or ev.get("escalated")) and isinstance(ev.get("record"), dict):
-            _monitor_append_jsonl(_monitor_events_path(root), {
-                "ts": _monitor_iso(), "monitor_id": state.get("id"),
-                "event": "anomaly_recorded", "new": bool(ev.get("new")),
-                "escalated": bool(ev.get("escalated")),
-                "anomaly": _monitor_anomaly_summary(ev["record"])})
-    for a in all_rec_events:
-        aid = a.get("id")
-        if aid and aid not in recovered_ids:
-            recovered_ids.append(aid)
-        if aid:
-            _monitor_append_jsonl(_monitor_events_path(root), {
-                "ts": _monitor_iso(), "monitor_id": state.get("id"),
-                "event": "anomaly_recovered", "anomaly": _monitor_anomaly_summary(a)})
-    focus_ids = []
-    for aid in new_ids + escalated_ids + recovered_ids:
-        if aid and aid not in focus_ids:
-            focus_ids.append(aid)
-
-    # Optional scheduled model analysis is executed by daemon loop before a
-    # scheduled report; here we finalize derived status and decide alerts.
-    _monitor_update_derived(state, alive=True, now=now)
-    significant_gap_kinds = {
-        "log_missing", "log_disappeared", "log_rotated", "log_truncated",
-        "time_rollback", "log_not_regular", "log_stat_error", "log_read_error",
-        "process_exit", "monitor_interrupted", "partial_line_too_long",
-    }
-    significant_gap = any((g or {}).get("kind") in significant_gap_kinds
-                          for g in all_gap_events)
-    changed = bool(focus_ids) or significant_gap
-    status_changed = (state.get("severity") != prev_sev or
-                      state.get("data_status") != prev_data or
-                      state.get("simulation_status") != prev_sim)
-    if first_check:
-        kind = "anomaly" if focus_ids else "initial"
-        _monitor_emit_report(cfg, root, state, kind=kind,
-                             focus_ids=focus_ids, full=True)
-        state["next_report_at"] = now + float(state["spec"].get("report_interval_s") or 900.0)
-    elif changed or status_changed:
-        kind = ("recovery" if (not new_ids and not escalated_ids and recovered_ids
-                               and not significant_gap)
-                else ("anomaly" if (new_ids or escalated_ids) else "status"))
-        _monitor_emit_report(cfg, root, state, kind=kind,
-                             focus_ids=focus_ids, full=True)
-    elif now >= float(state.get("next_report_at") or 0):
-        _monitor_emit_report(cfg, root, state, kind="scheduled",
-                             focus_ids=[], full=True)
-        state["next_report_at"] = now + float(state["spec"].get("report_interval_s") or 900.0)
-
-    terminal = None
-    if state.get("end_seen"):
-        terminal = ("normal_end", "finished")
-    elif state.get("pid_exited"):
-        terminal = ("abnormal_exit", "failed")
-    elif (state.get("spec") or {}).get("stop_on_fatal") and any(
-            a.get("kind") == "fatal_error" and not a.get("recovered")
-            for a in state.get("anomalies") or []):
-        terminal = ("stop_on_fatal", "failed")
-    else:
-        spec = state.get("spec") or {}
-        stop_status = spec.get("stop_on_status")
-        if stop_status:
-            sev_now = state.get("severity")
-            hit = False
-            if stop_status == "unknown":
-                hit = (sev_now == "unknown")
-            elif stop_status == "normal":
-                hit = True
-            else:
-                hit = (MONITOR_SEVERITY_RANK.get(sev_now, 0) >=
-                       MONITOR_SEVERITY_RANK.get(stop_status, 0))
-            if hit:
-                terminal = (f"stop_on_status:{stop_status}", "stopped")
-        if terminal is None:
-            max_checks = spec.get("max_checks")
-            if max_checks is not None and int(state.get("checks", 0)) >= int(max_checks):
-                terminal = ("max_checks", "stopped")
-        if terminal is None:
-            dur = spec.get("duration_s")
-            if dur is not None and _monitor_active_elapsed(state, now) >= float(dur):
-                terminal = ("duration", "stopped")
-    return {"terminal": terminal, "focus_ids": focus_ids,
-            "new_ids": new_ids, "escalated_ids": escalated_ids,
-            "recovered_ids": recovered_ids, "gaps": len(all_gap_events)}
 
 
 def _monitor_build_ask_reply(state, question, reqid, model_result=None):
