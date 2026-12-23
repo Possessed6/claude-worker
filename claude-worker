@@ -29,7 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("CLAUDE_WORKER_STATE_DIR", str(HOME / ".local/state/claude-worker")))
 CONFIG_PATH = Path(os.environ.get("CLAUDE_WORKER_CONFIG", str(HOME / ".config/claude-worker/config.toml")))
@@ -381,7 +381,23 @@ def load_config(config_path=None):
 def ensure_dirs():
     old = os.umask(0o077)
     try:
-        for sub in ("", "events", "transcripts", "slots", "locks", "sessions"):
+        subs = ("", "events", "transcripts", "slots", "locks", "sessions")
+        uid = os.getuid()
+        for sub in subs:
+            p = STATE_DIR / sub
+            try:
+                st = os.lstat(str(p))
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                raise WorkerError("AUDIT_ERROR", f"cannot stat state path {p}: {e}")
+            if stat.S_ISLNK(st.st_mode):
+                raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {p}")
+            if st.st_uid != uid:
+                raise WorkerError("AUDIT_ERROR", f"state path not owned by current user: {p}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise WorkerError("AUDIT_ERROR", f"state path is not a directory: {p}")
+        for sub in subs:
             p = STATE_DIR / sub
             p.mkdir(parents=True, exist_ok=True)
             try:
@@ -397,8 +413,18 @@ def harden_state_tree():
 
     Never follows symlinks; refuses paths not owned by the current user.
     """
-    if not STATE_DIR.exists():
+    try:
+        st_root = os.lstat(str(STATE_DIR))
+    except FileNotFoundError:
         return
+    except OSError as e:
+        raise WorkerError("AUDIT_ERROR", f"cannot stat state directory {STATE_DIR}: {e}")
+    if stat.S_ISLNK(st_root.st_mode):
+        raise WorkerError("AUDIT_ERROR", f"refusing symlinked state directory: {STATE_DIR}")
+    if st_root.st_uid != os.getuid():
+        raise WorkerError("AUDIT_ERROR", f"state directory not owned by current user: {STATE_DIR}")
+    if not stat.S_ISDIR(st_root.st_mode):
+        raise WorkerError("AUDIT_ERROR", f"state path is not a directory: {STATE_DIR}")
     uid = os.getuid()
     root = os.path.realpath(str(STATE_DIR))
     seen = set()
@@ -683,10 +709,16 @@ def cmd_guard():
                 reason = "glob pattern contains NUL byte"
         if reason is None:
             path = ti.get("path") or cwd
-            reason = check_path_denied(path, cfg, cwd)
+            if not isinstance(path, str) or not path.strip():
+                reason = "missing path and cwd in hook input (fail-closed)"
+            else:
+                reason = check_path_denied(path, cfg, cwd)
     elif tool == "Grep":
         path = ti.get("path") or cwd
-        reason = check_path_denied(path, cfg, cwd)
+        if not isinstance(path, str) or not path.strip():
+            reason = "missing path and cwd in hook input (fail-closed)"
+        else:
+            reason = check_path_denied(path, cfg, cwd)
     elif tool in ("Read", "Edit", "Write"):
         p = ti.get("file_path") or ti.get("path")
         if not isinstance(p, str) or not p.strip():
@@ -1663,7 +1695,6 @@ def do_call(args, cfg, task, resume_sid=None):
                     event_writer.write(json.dumps({"type": "raw_stdout",
                                                    "text": truncate_text(redact_text(line), 4000)},
                                                   ensure_ascii=False), sid_hint=sid)
-                    last_progress = time.monotonic()
                     continue
                 if isinstance(msg, dict) and (
                     msg.get("type") == "stream_event"
@@ -1857,12 +1888,14 @@ def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
                           call_id, signum, started, queue_duration_s):
     duration_s = round(time.monotonic() - started, 3)
     error_msg = f"interrupted by signal {signum}"
+    audit_msg = "interrupted before transcript/events finalized"
     payload = make_payload(
         ok=False, is_error=True, result="", error=error_msg,
         error_code="INTERRUPTED", session_id=resume_sid, call_id=call_id,
         cwd=cwd, original_cwd=original_cwd, resumed=bool(resume_sid),
         resume_of=resume_sid, duration_s=duration_s,
         queue_duration_s=queue_duration_s, exit_code=128 + signum,
+        audit_ok=False, audit_error=audit_msg,
     )
     try:
         append_call_record(cfg, {
@@ -1874,10 +1907,12 @@ def _finalize_interrupted(cfg, args, task, cwd, original_cwd, resume_sid,
             "session_id": resume_sid, "ok": False, "is_error": True,
             "error_code": "INTERRUPTED", "exit_code": 128 + signum,
             "duration_s": duration_s, "queue_duration_s": queue_duration_s,
-            "timeout": None,
+            "timeout": None, "audit_ok": False, "audit_warnings": [audit_msg],
+            "events_truncated": False, "transcript": None, "events": None,
         })
     except Exception:
         pass
+    print(f"claude-worker: audit warning: {audit_msg}", file=sys.stderr)
     print(json.dumps(payload, ensure_ascii=False))
     return 1
 

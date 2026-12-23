@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.0**（2026-12-23 工程化升级版，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.1**（2026-12-23 工程化升级版 + 验收补丁，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 

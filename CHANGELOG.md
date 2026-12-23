@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.1 — 2026-12-23
+- Acceptance fixes: `__guard` now fail-closed when Glob/Grep path and cwd are both
+  missing; non-JSON stdout noise no longer resets the stall progress timer;
+  `ensure_dirs`/`harden_state_tree` reject a symlinked STATE_DIR itself (not only
+  symlinks inside it); `_finalize_interrupted` reports `audit_ok=false` /
+  `audit_error` and records audit warnings in calls.jsonl; local config.toml set to
+  600 to match README/install.sh. Tests: 39 offline tests (3 new regressions).
+
 ## v1.2.0 — 2026-12-23
 - P0: resume now restores the session's original working directory; session metadata
   (`sessions/<sid>.json`) with fallback to events-init / calls-index; explicit `--cwd`

@@ -279,6 +279,42 @@ class TestUnitFunctions(Base):
     def mod_defaults(self):
         return dict(load_module(self.home).DEFAULT_CONFIG)
 
+    def test_guard_missing_path_and_cwd_denies(self):
+        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n')
+        def guard(payload):
+            return subprocess.run([sys.executable, str(WRAPPER), "__guard"],
+                                  input=json.dumps(payload), capture_output=True, text=True,
+                                  env=self.env, cwd=str(self.dirA))
+        for tool in ("Glob", "Grep"):
+            r = guard({"tool_name": tool, "tool_input": {"pattern": "*.txt"}})
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("deny", r.stdout, f"{tool} without path/cwd must be denied")
+        # with cwd present an allowed path is still fine
+        r = guard({"tool_name": "Grep", "tool_input": {"pattern": "x"}, "cwd": str(self.dirA)})
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), "")
+
+    def test_harden_rejects_symlinked_state_root(self):
+        m = load_module(self.home)
+        real = self.home / "real_state"
+        real.mkdir()
+        f = real / "calls.jsonl"
+        f.write_text("x")
+        os.chmod(real, 0o755)
+        os.chmod(f, 0o644)
+        link = self.home / "state_link"
+        os.symlink(str(real), str(link))
+        m.STATE_DIR = link
+        with self.assertRaises(m.WorkerError) as cm:
+            m.harden_state_tree()
+        self.assertEqual(cm.exception.code, "AUDIT_ERROR")
+        with self.assertRaises(m.WorkerError) as cm:
+            m.ensure_dirs()
+        self.assertEqual(cm.exception.code, "AUDIT_ERROR")
+        # external target untouched
+        self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o644)
+
     def test_guard_settings_content(self):
         m = load_module(self.home)
         s = json.loads(m.build_guard_settings(m.DEFAULT_CONFIG))
@@ -616,6 +652,15 @@ class TestCallIntegration(Base):
         pid = self.fake_entries()[0]["pid"]
         self.assert_pid_dead(pid)
 
+    def test_raw_noise_does_not_reset_stall(self):
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "--timeout", "10",
+                         "--stall-timeout", "0.8", "MODE_RAWNOISE:30"])
+        d = self.parse(r)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(d["error_code"], "STALL_TIMEOUT")
+        self.assertIn("raw_stdout", Path(d["events"]).read_text())
+        self.assert_pid_dead(self.fake_entries()[0]["pid"])
+
     def test_delta_progress_prevents_stall(self):
         r = self.run_cw(["run", "--cwd", str(self.dirA), "--timeout", "10",
                          "--stall-timeout", "0.8", "MODE_DELTA:1.5"])
@@ -703,7 +748,12 @@ class TestCallIntegration(Base):
         d = json.loads(out)
         self.assertEqual(d["error_code"], "INTERRUPTED")
         self.assertFalse(d["ok"])
+        self.assertFalse(d["audit_ok"])
+        self.assertIn("interrupted", d["audit_error"])
         self.assert_pid_dead(fake_pid)
+        recs = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+        self.assertFalse(recs[-1]["audit_ok"])
+        self.assertTrue(recs[-1]["audit_warnings"])
 
     def test_audit_permissions_fixed_and_symlink_refused(self):
         # pre-existing permissive state files should be hardened

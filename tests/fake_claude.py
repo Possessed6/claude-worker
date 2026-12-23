@@ -103,6 +103,14 @@ def main():
         emit({"type": "assistant", "session_id": sid,
               "message": {"content": [{"type": "text", "text": "OK"}]}})
         return result("OK")
+    if "MODE_RAWNOISE:" in prompt:
+        sec = float(prompt.split("MODE_RAWNOISE:", 1)[1].split()[0])
+        end = time.time() + sec
+        while time.time() < end:
+            sys.stdout.write("not-json noise line\n")
+            sys.stdout.flush()
+            time.sleep(0.1)
+        return result("OK")
     if "MODE_HEARTBEAT:" in prompt:
         sec = float(prompt.split("MODE_HEARTBEAT:", 1)[1].split()[0])
         end = time.time() + sec
