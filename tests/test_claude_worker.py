@@ -1472,6 +1472,445 @@ class TestListShow(Base):
         self.assertEqual(json.loads(r.stdout)["error_code"], "SESSION_AMBIGUOUS")
 
 
+class TestAuditUnicodeAndAlignment(Base):
+    @staticmethod
+    def strict_json(text):
+        def bad(x):
+            raise ValueError(f"non-finite JSON constant: {x}")
+        return json.loads(text, parse_constant=bad)
+
+    @staticmethod
+    def physical_records(path):
+        raw = Path(path).read_text(encoding="utf-8")
+        return [x for x in raw.split("\n") if x != ""]
+
+    def test_jsonl_unicode_line_separators(self):
+        for idx, sep in enumerate(("\u2028", "\u2029", "\u0085")):
+            with self.subTest(sep=f"U+{ord(sep):04X}"):
+                st = self.home / f"state_unicode_{idx}"
+                env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+                task1 = f"ECHO:first{sep}note"
+                caller1 = f"caller-a{sep}seg"
+                r1 = self.run_cw(["run", "--cwd", str(self.dirA), "--caller", caller1, task1],
+                                 env_extra=env)
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                d1 = self.strict_json(r1.stdout)
+                self.assertTrue(d1["ok"])
+                sid = d1["session_id"]
+                task2 = f"ECHO:second{sep}tail"
+                caller2 = f"caller-b{sep}seg"
+                r2 = self.run_cw(["resume", sid, "--caller", caller2, task2], env_extra=env)
+                self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+                self.assertTrue(self.strict_json(r2.stdout)["ok"])
+
+                idx_path = st / "calls.jsonl"
+                phys = self.physical_records(idx_path)
+                self.assertEqual(len(phys), 2)
+                parsed_phys = [self.strict_json(x) for x in phys]
+                self.assertEqual([x["task"] for x in parsed_phys], [task1, task2])
+                self.assertEqual([x["caller"] for x in parsed_phys], [caller1, caller2])
+
+                r_list = self.run_cw(["list", "--json", "--limit", "10"], env_extra=env)
+                self.assertEqual(r_list.returncode, 0, r_list.stderr)
+                lj = self.strict_json(r_list.stdout)
+                self.assertEqual(lj["count"], 2)
+                self.assertEqual(len(lj["calls"]), 2)
+                self.assertEqual([x["task"] for x in lj["calls"]], [task1, task2])
+                self.assertEqual([x["caller"] for x in lj["calls"]], [caller1, caller2])
+
+                r_lt = self.run_cw(["list", "--limit", "10"], env_extra=env)
+                self.assertEqual(r_lt.returncode, 0, r_lt.stderr)
+                lines = [x for x in r_lt.stdout.split("\n") if x.strip()]
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(all(sep not in line for line in lines))
+                self.assertIn("first", lines[0])
+                self.assertIn("second", lines[1])
+
+                r_show = self.run_cw(["show", sid, "--json"], env_extra=env)
+                self.assertEqual(r_show.returncode, 0, r_show.stderr)
+                sj = self.strict_json(r_show.stdout)
+                self.assertEqual(len(sj["calls"]), 2)
+                self.assertEqual([x["task"] for x in sj["calls"]], [task1, task2])
+                self.assertEqual([x["caller"] for x in sj["calls"]], [caller1, caller2])
+                self.assertEqual(sj["results"], ["first", "second"])
+                self.assertEqual([x["status"] for x in sj["call_results"]],
+                                 ["matched", "matched"])
+                r_st = self.run_cw(["show", sid, "--text"], env_extra=env)
+                self.assertIn(task1, r_st.stdout)
+                self.assertIn(task2, r_st.stdout)
+                self.assertIn("result: first", r_st.stdout)
+                self.assertIn("result: second", r_st.stdout)
+
+    def test_show_unicode_result_preserved(self):
+        st = self.home / "state_unicode_results"
+        evdir = st / "events"
+        evdir.mkdir(parents=True)
+        for idx, sep in enumerate(("\u2028", "\u2029", "\u0085")):
+            with self.subTest(sep=f"U+{ord(sep):04X}"):
+                sid = f"aaaaaaaa-bbbb-cccc-dddd-00000000000{idx}"
+                result = (f"历史{sep}结果😀\\n\\t literal-backslash\\path{sep}")
+                result += "换行\n制表\t结束"
+                init = {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                        "session_id": sid, "tools": ["Glob", "Grep", "Read"]}
+                res = {"type": "result", "subtype": "success", "is_error": False,
+                       "result": result, "session_id": sid,
+                       "usage": {"input_tokens": 1, "output_tokens": 2},
+                       "total_cost_usd": 0.001, "num_turns": 1}
+                ev_path = evdir / f"{sid}.jsonl"
+                raw = (json.dumps(init, ensure_ascii=False) + "\n"
+                       + json.dumps(res, ensure_ascii=False) + "\n")
+                self.assertEqual(len([x for x in raw.split("\n") if x]), 2)
+                ev_path.write_text(raw, encoding="utf-8")
+                env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+                rj = self.run_cw(["show", sid, "--json"], env_extra=env)
+                self.assertEqual(rj.returncode, 0, rj.stderr)
+                sj = self.strict_json(rj.stdout)
+                self.assertEqual(sj["results"], [result])
+                self.assertEqual(sj["unassigned_results"][0]["result"], result)
+                self.assertIn("无法确认", sj["unassigned_results"][0]["reason"])
+                rt = self.run_cw(["show", sid, "--text"], env_extra=env)
+                self.assertEqual(rt.returncode, 0, rt.stderr)
+                self.assertIn(result, rt.stdout)
+                self.assertIn("无法确认归属", rt.stdout)
+
+    def test_show_call_result_alignment(self):
+        tasks = ["ECHO:alpha\u2028tail", "ECHO:beta\u2029tail",
+                 "ECHO:gamma\u0085tail"]
+        expected = ["alpha", "beta", "gamma"]
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "--caller", "split-1",
+                                     tasks[0]]))
+        sid = d1["session_id"]
+        self.parse(self.run_cw(["resume", sid, "--caller", "split-2", tasks[1]]))
+        self.parse(self.run_cw(["resume", sid, "--caller", "split-3", tasks[2]]))
+        self.assertEqual(len(self.physical_records(self.state / "calls.jsonl")), 3)
+        self.assertEqual(self.strict_json(
+            self.run_cw(["list", "--json", "--limit", "10"]).stdout)["count"], 3)
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"]).stdout)
+        self.assertEqual([x["task"] for x in sj["calls"]], tasks)
+        self.assertEqual(sj["results"], expected)
+        self.assertEqual(len(sj["call_results"]), 3)
+        for i, cr in enumerate(sj["call_results"]):
+            self.assertEqual(cr["call_id"], sj["calls"][i]["call_id"])
+            self.assertEqual(cr["status"], "matched")
+            self.assertEqual(cr["result"], expected[i])
+        self.assertEqual(sj["unassigned_results"], [])
+        # result events carry the stable call_id association
+        ev_path = self.state / "events" / f"{sid}.jsonl"
+        ev_results = []
+        for line in self.physical_records(ev_path):
+            msg = self.strict_json(line)
+            if msg.get("type") == "result":
+                ev_results.append((msg.get("result"), msg.get("_claude_worker_call_id")))
+        self.assertEqual([x[0] for x in ev_results], expected)
+        self.assertEqual([x[1] for x in ev_results], [x["call_id"] for x in sj["calls"]])
+        # text pairs each task with exactly its own result
+        rt = self.run_cw(["show", sid, "--text"])
+        self.assertEqual(rt.returncode, 0, rt.stderr)
+        lines = rt.stdout.split("\n")
+        pairs = []
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                self.assertTrue(lines[i + 1].startswith("   result: "),
+                                lines[i:i + 2])
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual([x[0] for x in pairs], tasks)
+        self.assertEqual([x[1] for x in pairs], expected)
+
+    def test_show_missing_result_no_misalignment(self):
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:first"]))
+        sid = d1["session_id"]
+        r2 = self.run_cw(["resume", sid, "MODE_NO_RESULT"])
+        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+        d2 = self.parse(r2)
+        self.assertFalse(d2["ok"])
+        self.assertEqual(d2["error_code"], "RESULT_MISMATCH")
+        d3 = self.parse(self.run_cw(["resume", sid, "ECHO:third"]))
+        self.assertTrue(d3["ok"])
+        self.assertEqual(d3["result"], "third")
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"]).stdout)
+        self.assertEqual(len(sj["calls"]), 3)
+        self.assertEqual(sj["results"], ["first", "third"])
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["matched", "missing", "matched"])
+        self.assertEqual([x["result"] for x in sj["call_results"]],
+                         ["first", None, "third"])
+        self.assertIn("结果缺失", sj["call_results"][1]["message"])
+        self.assertEqual(sj["unassigned_results"], [])
+        rt = self.run_cw(["show", sid, "--text"])
+        lines = rt.stdout.split("\n")
+        pairs = []
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                self.assertTrue(lines[i + 1].startswith("   result: "))
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual([x[0] for x in pairs], ["ECHO:first", "MODE_NO_RESULT", "ECHO:third"])
+        self.assertEqual(pairs[0][1], "first")
+        self.assertIn("结果缺失", pairs[1][1])
+        self.assertNotIn("first", pairs[1][1])
+        self.assertNotIn("third", pairs[1][1])
+        self.assertEqual(pairs[2][1], "third")
+
+    def test_show_corrupt_jsonl_no_misalignment(self):
+        secret = "SECRET_CORRUPT_LINE_CONTENT_DO_NOT_ECHO"
+        # corrupt calls.jsonl middle record
+        st = self.home / "state_corrupt_calls"
+        env = {"CLAUDE_WORKER_STATE_DIR": str(st)}
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:r1"], env_extra=env))
+        sid = d1["session_id"]
+        self.parse(self.run_cw(["resume", sid, "ECHO:r2"], env_extra=env))
+        self.parse(self.run_cw(["resume", sid, "ECHO:r3"], env_extra=env))
+        idx = st / "calls.jsonl"
+        records = self.physical_records(idx)
+        self.assertEqual(len(records), 3)
+        records[1] = '{"broken": "' + secret
+        idx.write_text("\n".join(records) + "\n", encoding="utf-8")
+        r_list = self.run_cw(["list", "--json", "--limit", "10"], env_extra=env)
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        lj = self.strict_json(r_list.stdout)
+        self.assertEqual(lj["count"], 2)
+        self.assertEqual([x["task"] for x in lj["calls"]], ["ECHO:r1", "ECHO:r3"])
+        self.assertIn("diagnostics", lj)
+        diag_text = " ".join(d["message"] for d in lj["diagnostics"])
+        self.assertIn(str(idx), diag_text)
+        self.assertIn("line 2", diag_text)
+        self.assertIn("JSONDecodeError", diag_text)
+        self.assertIn(str(idx), r_list.stderr)
+        self.assertIn("line 2", r_list.stderr)
+        self.assertIn("JSONDecodeError", r_list.stderr)
+        self.assertNotIn(secret, r_list.stdout)
+        self.assertNotIn(secret, r_list.stderr)
+        r_lt = self.run_cw(["list", "--limit", "10"], env_extra=env)
+        self.assertEqual(len([x for x in r_lt.stdout.split("\n") if x.strip()]), 2)
+        self.assertNotIn(secret, r_lt.stdout + r_lt.stderr)
+        r_show = self.run_cw(["show", sid, "--json"], env_extra=env)
+        self.assertEqual(r_show.returncode, 0, r_show.stderr)
+        sj = self.strict_json(r_show.stdout)
+        self.assertEqual(len(sj["calls"]), 2)
+        self.assertEqual(sj["results"], ["r1", "r2", "r3"])
+        self.assertEqual([x["status"] for x in sj["call_results"]], ["matched", "matched"])
+        self.assertEqual([x["result"] for x in sj["call_results"]], ["r1", "r3"])
+        self.assertEqual(len(sj["unassigned_results"]), 1)
+        self.assertEqual(sj["unassigned_results"][0]["result"], "r2")
+        self.assertTrue(sj["unassigned_results"][0]["call_id"])
+        self.assertIn("line 2", " ".join(d["message"] for d in sj["diagnostics"]))
+        self.assertNotIn(secret, r_show.stdout + r_show.stderr)
+        r_st = self.run_cw(["show", sid, "--text"], env_extra=env)
+        lines = r_st.stdout.split("\n")
+        pairs = []
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual(pairs, [("ECHO:r1", "r1"), ("ECHO:r3", "r3")])
+        self.assertIn("无法确认归属", r_st.stdout)
+        self.assertIn("r2", r_st.stdout)
+        self.assertNotIn(secret, r_st.stdout + r_st.stderr)
+
+        # corrupt events.jsonl result line: later results do not shift
+        st2 = self.home / "state_corrupt_events"
+        env2 = {"CLAUDE_WORKER_STATE_DIR": str(st2)}
+        d1 = self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:r1"], env_extra=env2))
+        sid2 = d1["session_id"]
+        self.parse(self.run_cw(["resume", sid2, "ECHO:r2"], env_extra=env2))
+        self.parse(self.run_cw(["resume", sid2, "ECHO:r3"], env_extra=env2))
+        ev_path = st2 / "events" / f"{sid2}.jsonl"
+        ev_lines = self.physical_records(ev_path)
+        bad_lineno = None
+        for i, line in enumerate(ev_lines):
+            try:
+                msg = self.strict_json(line)
+            except Exception:
+                continue
+            if msg.get("type") == "result" and msg.get("result") == "r2":
+                bad_lineno = i + 1
+                ev_lines[i] = '{"type": "result", "result": "' + secret
+                break
+        self.assertIsNotNone(bad_lineno)
+        ev_path.write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+        r_show2 = self.run_cw(["show", sid2, "--json"], env_extra=env2)
+        self.assertEqual(r_show2.returncode, 0, r_show2.stderr)
+        sj2 = self.strict_json(r_show2.stdout)
+        self.assertEqual(len(sj2["calls"]), 3)
+        self.assertEqual(sj2["results"], ["r1", "r3"])
+        self.assertEqual([x["status"] for x in sj2["call_results"]],
+                         ["matched", "missing", "matched"])
+        self.assertEqual([x["result"] for x in sj2["call_results"]], ["r1", None, "r3"])
+        dtext = " ".join(d["message"] for d in sj2["diagnostics"])
+        self.assertIn(str(ev_path), dtext)
+        self.assertIn(f"line {bad_lineno}", dtext)
+        self.assertIn("JSONDecodeError", dtext)
+        self.assertIn(str(ev_path), r_show2.stderr)
+        self.assertNotIn(secret, r_show2.stdout + r_show2.stderr)
+        r_st2 = self.run_cw(["show", sid2, "--text"], env_extra=env2)
+        lines2 = r_st2.stdout.split("\n")
+        pairs2 = []
+        for i, line in enumerate(lines2):
+            if line.startswith("   task: "):
+                pairs2.append((line[len("   task: "):],
+                               lines2[i + 1][len("   result: "):]))
+        self.assertEqual([x[0] for x in pairs2], ["ECHO:r1", "ECHO:r2", "ECHO:r3"])
+        self.assertEqual(pairs2[0][1], "r1")
+        self.assertIn("结果缺失", pairs2[1][1])
+        self.assertEqual(pairs2[2][1], "r3")
+
+        # truncated final calls line is diagnosed and skipped
+        st3 = self.home / "state_truncated_tail"
+        env3 = {"CLAUDE_WORKER_STATE_DIR": str(st3)}
+        self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:t1"], env_extra=env3))
+        self.parse(self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:t2"], env_extra=env3))
+        idx3 = st3 / "calls.jsonl"
+        recs3 = self.physical_records(idx3)
+        self.assertEqual(len(recs3), 2)
+        recs3[1] = recs3[1][:-8]
+        idx3.write_text("\n".join(recs3), encoding="utf-8")  # no trailing newline
+        r_tr = self.run_cw(["list", "--json"], env_extra=env3)
+        self.assertEqual(r_tr.returncode, 0, r_tr.stderr)
+        lj3 = self.strict_json(r_tr.stdout)
+        self.assertEqual(lj3["count"], 1)
+        self.assertEqual(lj3["calls"][0]["task"], "ECHO:t1")
+        self.assertIn("incomplete final JSON record", r_tr.stderr)
+        self.assertIn("line 2", r_tr.stderr)
+        self.assertIn("JSONDecodeError", r_tr.stderr)
+
+    def test_legacy_audit_compatibility(self):
+        sid = "dddddddd-1111-2222-3333-444444444444"
+
+        def make_legacy_state(name, results, include_init=True, calls=None,
+                              meta=True):
+            st = self.home / name
+            (st / "events").mkdir(parents=True)
+            if meta:
+                (st / "sessions").mkdir()
+                meta_obj = {
+                    "session_id": sid,
+                    "original_cwd": str(self.dirA),
+                    "created": "2025-01-01T00:00:00",
+                    "updated": "2025-01-01T00:00:10",
+                    "model": "legacy-model",
+                    "call_ids": [x.get("call_id") for x in (calls or []) if x.get("call_id")],
+                }
+                (st / "sessions" / f"{sid}.json").write_text(
+                    json.dumps(meta_obj), encoding="utf-8")
+            event_lines = []
+            cwds = [str(self.dirA), str(self.dirB)]
+            for i, result in enumerate(results):
+                if include_init:
+                    event_lines.append(json.dumps({
+                        "type": "system", "subtype": "init",
+                        "cwd": cwds[i % len(cwds)],
+                        "session_id": sid, "tools": ["Glob", "Grep", "Read"]},
+                        ensure_ascii=False))
+                event_lines.append(json.dumps({
+                    "type": "result", "subtype": "success", "is_error": False,
+                    "result": result, "session_id": sid,
+                    "usage": {"input_tokens": 1, "output_tokens": 2},
+                    "total_cost_usd": 0.001, "num_turns": 1},
+                    ensure_ascii=False))
+            (st / "events" / f"{sid}.jsonl").write_text(
+                "\n".join(event_lines) + "\n", encoding="utf-8")
+            if calls is not None:
+                (st / "calls.jsonl").write_text(
+                    "\n".join(json.dumps(x, ensure_ascii=False) for x in calls) + "\n",
+                    encoding="utf-8")
+            return st, {"CLAUDE_WORKER_STATE_DIR": str(st)}
+
+        def call_rec(cid, task, cwd, result, resume_of=None):
+            rec = {
+                "ts": "2025-01-01T00:00:01", "call_id": cid, "caller": "legacy",
+                "cwd": cwd, "original_cwd": str(self.dirA),
+                "task": task, "session_id": sid, "ok": True, "is_error": False,
+                "error_code": None, "result_chars": len(result),
+            }
+            if resume_of:
+                rec["resume_of"] = resume_of
+            return rec
+
+        # complete legacy events/calls with init boundaries remain readable
+        calls_a = [call_rec("legacycid1", "old task one", str(self.dirA), "legacy one"),
+                   call_rec("legacycid2", "old task two", str(self.dirB), "legacy two", sid)]
+        st_a, env_a = make_legacy_state("legacy_a", ["legacy one", "legacy two"],
+                                        include_init=True, calls=calls_a, meta=True)
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env_a).stdout)
+        self.assertEqual(len(sj["calls"]), 2)
+        self.assertEqual(sj["results"], ["legacy one", "legacy two"])
+        self.assertEqual([x["status"] for x in sj["call_results"]], ["matched", "matched"])
+        self.assertEqual([x["result"] for x in sj["call_results"]],
+                         ["legacy one", "legacy two"])
+        self.assertEqual(sj["meta"]["original_cwd"], str(self.dirA))
+        self.assertNotIn("add_dirs", sj["meta"])
+        rt = self.run_cw(["show", sid, "--text"], env_extra=env_a)
+        pairs = []
+        lines = rt.stdout.split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("   task: "):
+                pairs.append((line[len("   task: "):],
+                              lines[i + 1][len("   result: "):]))
+        self.assertEqual(pairs, [("old task one", "legacy one"),
+                                 ("old task two", "legacy two")])
+        # historical meta without add_dirs can still be resumed; mixed legacy/new aligns
+        r_res = self.run_cw(["resume", sid, "ECHO:legacyresume"], env_extra=env_a)
+        self.assertEqual(r_res.returncode, 0, r_res.stdout + r_res.stderr)
+        d_res = self.strict_json(r_res.stdout)
+        self.assertTrue(d_res["ok"])
+        self.assertEqual(d_res["result"], "legacyresume")
+        self.assertEqual(d_res["add_dirs"], [])
+        sj2 = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env_a).stdout)
+        self.assertEqual(len(sj2["calls"]), 3)
+        self.assertEqual(sj2["results"], ["legacy one", "legacy two", "legacyresume"])
+        self.assertEqual([x["status"] for x in sj2["call_results"]],
+                         ["matched", "matched", "matched"])
+        self.assertEqual([x["result"] for x in sj2["call_results"]],
+                         ["legacy one", "legacy two", "legacyresume"])
+
+        # partial historical calls index: do not guess, report uncertainty
+        for keep_idx in (0, 1):
+            with self.subTest(partial_keep=keep_idx):
+                calls_b = [calls_a[keep_idx]]
+                st_b, env_b = make_legacy_state(f"legacy_partial_{keep_idx}",
+                                                ["legacy one", "legacy two"],
+                                                include_init=True, calls=calls_b, meta=False)
+                r_b = self.run_cw(["show", sid, "--json"], env_extra=env_b)
+                self.assertEqual(r_b.returncode, 0, r_b.stderr)
+                sjb = self.strict_json(r_b.stdout)
+                self.assertEqual(len(sjb["calls"]), 1)
+                self.assertEqual(sjb["results"], ["legacy one", "legacy two"])
+                self.assertEqual(sjb["call_results"][0]["status"], "uncertain")
+                self.assertEqual(len(sjb["unassigned_results"]), 2)
+                self.assertTrue(all("无法可靠关联" in x["reason"]
+                                    for x in sjb["unassigned_results"]))
+                r_tb = self.run_cw(["show", sid, "--text"], env_extra=env_b)
+                self.assertIn("关联不确定", r_tb.stdout)
+                self.assertIn("无法确认归属", r_tb.stdout)
+                self.assertIn("legacy one", r_tb.stdout)
+                self.assertIn("legacy two", r_tb.stdout)
+
+        # historical result-only events with a single call: validated pair is reliable
+        calls_c = [call_rec("legacycidc", "solo task", str(self.dirA), "solo result")]
+        st_c, env_c = make_legacy_state("legacy_single", ["solo result"],
+                                        include_init=False, calls=calls_c, meta=False)
+        sjc = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env_c).stdout)
+        self.assertEqual(sjc["results"], ["solo result"])
+        self.assertEqual(sjc["call_results"][0]["status"], "matched")
+        self.assertEqual(sjc["call_results"][0]["result"], "solo result")
+
+        # equal counts without call_id/init boundaries are not blindly index-paired
+        calls_d = [call_rec("legacycidd1", "task one", str(self.dirA), "unmarked one"),
+                   call_rec("legacycidd2", "task two", str(self.dirA), "unmarked two")]
+        st_d, env_d = make_legacy_state("legacy_ambiguous", ["unmarked one", "unmarked two"],
+                                        include_init=False, calls=calls_d, meta=False)
+        sjd = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env_d).stdout)
+        self.assertEqual(len(sjd["calls"]), 2)
+        self.assertEqual(sjd["results"], ["unmarked one", "unmarked two"])
+        self.assertEqual([x["status"] for x in sjd["call_results"]],
+                         ["uncertain", "uncertain"])
+        self.assertEqual(len(sjd["unassigned_results"]), 2)
+        r_td = self.run_cw(["show", sid, "--text"], env_extra=env_d)
+        self.assertIn("关联不确定", r_td.stdout)
+        self.assertIn("无法确认归属", r_td.stdout)
+
+
 class TestDoctor(Base):
     def test_doctor_json_pass_and_checks(self):
         self.make_skills()
@@ -1595,6 +2034,190 @@ class TestDoctor(Base):
         self.assertIn("doctor: PASS", r.stdout)
         for entry in self.fake_entries():
             self.assertIn(entry.get("mode"), ("version", "help"))
+
+    def _discoverable_fake_bin(self):
+        bindir = self.home / "bin"
+        bindir.mkdir()
+        claude = bindir / "claude"
+        claude.write_text(FAKE.read_text(encoding="utf-8"), encoding="utf-8")
+        claude.chmod(0o755)
+        os.symlink(sys.executable, str(bindir / "python3"))
+        return bindir
+
+    @staticmethod
+    def _strict_json(text):
+        def bad(x):
+            raise ValueError(f"non-finite JSON constant: {x}")
+        return json.loads(text, parse_constant=bad)
+
+    def _probe_entries(self):
+        return [e for e in self.fake_entries()
+                if "-p" in e.get("argv", []) or "--print" in e.get("argv", [])]
+
+    def test_doctor_invalid_config_skips_probe(self):
+        self.make_skills()
+        bindir = self._discoverable_fake_bin()
+        base = f'allowed_roots = ["{self.root}"]\n'
+        configs = {
+            "unknown_key": base + "unknown_option = 1\n",
+            "duplicate_key": base + "total_timeout_s = 5\ntotal_timeout_s = 6\n",
+            "invalid_bool": base + 'allow_write = "false"\n',
+            "invalid_number_type": base + 'total_timeout_s = "5"\n',
+            "nan": base + "total_timeout_s = nan\n",
+            "overflow": base + "total_timeout_s = 1.0e999\n",
+            "invalid_directory": 'allowed_roots = ["relative/path"]\n',
+        }
+        for name, text in configs.items():
+            with self.subTest(config=name):
+                self.cfg_path.write_text(text, encoding="utf-8")
+                st = self.home / f"state_doc_invalid_{name}"
+                env = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(st)}
+                r = self.run_cw(["doctor", "--json"], env_extra=env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                d = self._strict_json(r.stdout)
+                self.assertEqual(d["overall"], "FAIL")
+                checks = {c["name"]: c for c in d["checks"]}
+                self.assertEqual(checks["config"]["status"], "FAIL")
+                self.assertTrue(checks["config"]["message"])
+                self.assertIn(checks["python"]["status"], ("PASS",))
+                self.assertNotEqual(checks["probe"]["status"], "PASS")
+                self.assertIn("skipped", checks["probe"]["message"])
+                self.assertIn("invalid config", checks["probe"]["message"])
+                self.assertNotIn("probe", d)
+                self.assertNotIn("model", checks)
+                self.assertEqual(checks.get("skill_consistency", {}).get("status"), "PASS")
+                self.assertEqual(checks.get("codex_openai_yaml", {}).get("status"), "PASS")
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(st.exists())
+
+                r_txt = self.run_cw(["doctor"], env_extra=env)
+                self.assertEqual(r_txt.returncode, 1, r_txt.stdout + r_txt.stderr)
+                self.assertIn("FAIL config:", r_txt.stdout)
+                self.assertIn("skipped: invalid config", r_txt.stdout)
+                self.assertIn("doctor: FAIL", r_txt.stdout)
+                self.assertEqual(self.fake_entries(), [])
+                self.assertFalse(st.exists())
+
+    def test_doctor_invalid_config_no_probe_mode(self):
+        self.make_skills()
+        bindir = self._discoverable_fake_bin()
+        self.cfg_path.write_text(
+            f'allowed_roots = ["{self.root}"]\ntotal_timeout_s = nan\n', encoding="utf-8")
+        st = self.home / "state_invalid_no_probe"
+        env = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["doctor", "--no-probe", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        d = self._strict_json(r.stdout)
+        self.assertEqual(d["overall"], "FAIL")
+        checks = {c["name"]: c for c in d["checks"]}
+        self.assertEqual(checks["config"]["status"], "FAIL")
+        self.assertIn("total_timeout_s", checks["config"]["message"])
+        self.assertIn("skipped: invalid config", checks["probe"]["message"])
+        self.assertNotEqual(checks["probe"]["status"], "PASS")
+        self.assertNotIn("probe", d)
+        self.assertEqual(self.fake_entries(), [])
+        self.assertFalse(st.exists())
+        r_txt = self.run_cw(["doctor", "--no-probe"], env_extra=env)
+        self.assertEqual(r_txt.returncode, 1)
+        self.assertIn("FAIL config:", r_txt.stdout)
+        self.assertIn("skipped: invalid config", r_txt.stdout)
+        self.assertIn("doctor: FAIL", r_txt.stdout)
+        self.assertNotIn("doctor: PASS", r_txt.stdout)
+
+    def test_doctor_valid_config_probe_behavior(self):
+        self.make_skills()
+        bindir = self._discoverable_fake_bin()
+        self.write_config(text=f'allowed_roots = ["{self.root}"]\n')
+        env = {"PATH": str(bindir)}
+        r = self.run_cw(["doctor", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = self._strict_json(r.stdout)
+        self.assertEqual(d["overall"], "PASS")
+        checks = {c["name"]: c for c in d["checks"]}
+        self.assertEqual(checks["config"]["status"], "PASS")
+        self.assertEqual(checks["binary"]["status"], "PASS")
+        self.assertIn(str(bindir / "claude"), checks["binary"]["message"])
+        self.assertEqual(checks["cli_flags"]["status"], "PASS")
+        self.assertEqual(checks["probe"]["status"], "PASS")
+        self.assertEqual(d["probe"]["status"], "PASS")
+        self.assertEqual(d["probe"]["model"], "fake-model")
+        probes = self._probe_entries()
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["tools"], [])
+        self.assertIn("--no-session-persistence", probes[0]["argv"])
+        r2 = self.run_cw(["doctor", "--no-probe", "--json"], env_extra=env)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        d2 = self._strict_json(r2.stdout)
+        self.assertEqual(d2["overall"], "PASS")
+        checks2 = {c["name"]: c for c in d2["checks"]}
+        self.assertEqual(checks2["probe"]["status"], "PASS")
+        self.assertIn("skipped", checks2["probe"]["message"])
+        self.assertIn("--no-probe", checks2["probe"]["message"])
+        self.assertNotIn("probe", d2)
+        self.assertEqual(len(self._probe_entries()), 1)
+        for entry in self.fake_entries():
+            if entry not in probes:
+                self.assertIn(entry.get("mode"), ("version", "help"))
+
+    def test_doctor_invalid_config_state_side_effects(self):
+        bindir = self._discoverable_fake_bin()
+        self.cfg_path.write_text(
+            f'allowed_roots = ["{self.root}"]\ntotal_timeout_s = 1.0e999\n',
+            encoding="utf-8")
+        missing = self.home / "state_missing_invalid"
+        env = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(missing)}
+        r = self.run_cw(["doctor", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(missing.exists())
+        self.assertEqual(self.fake_entries(), [])
+
+        st = self.home / "state_existing_invalid"
+        (st / "events").mkdir(parents=True)
+        (st / "transcripts").mkdir()
+        (st / "sessions").mkdir()
+        (st / "locks").mkdir()
+        (st / "slots").mkdir()
+        os.chmod(st, 0o755)
+        os.chmod(st / "events", 0o755)
+        (st / "calls.jsonl").write_text('{"old": true}\n', encoding="utf-8")
+        (st / "events" / "old.jsonl").write_text('{"type": "result"}\n', encoding="utf-8")
+        (st / "sessions" / "old.json").write_text('{"original_cwd": "/tmp"}\n',
+                                                  encoding="utf-8")
+        (st / "transcripts" / "old.html").write_text("<html></html>", encoding="utf-8")
+        for p in (st / "calls.jsonl", st / "events" / "old.jsonl",
+                  st / "sessions" / "old.json", st / "transcripts" / "old.html"):
+            os.chmod(p, 0o644)
+
+        def snapshot(root):
+            items = {}
+
+            def rec(p):
+                s = os.lstat(p)
+                if stat.S_ISLNK(s.st_mode):
+                    items[str(p)] = ("link", os.readlink(p), s.st_mtime_ns, s.st_ctime_ns)
+                elif stat.S_ISDIR(s.st_mode):
+                    items[str(p)] = ("dir", stat.S_IMODE(s.st_mode),
+                                     s.st_mtime_ns, s.st_ctime_ns)
+                    for n in sorted(os.listdir(p)):
+                        rec(os.path.join(p, n))
+                else:
+                    items[str(p)] = ("file", stat.S_IMODE(s.st_mode),
+                                     s.st_mtime_ns, s.st_ctime_ns,
+                                     Path(p).read_bytes())
+
+            rec(str(root))
+            return items
+
+        before = snapshot(st)
+        env_existing = {"PATH": str(bindir), "CLAUDE_WORKER_STATE_DIR": str(st)}
+        r = self.run_cw(["doctor", "--json"], env_extra=env_existing)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.fake_entries(), [])
+        self.assertEqual(snapshot(st), before)
+        r_txt = self.run_cw(["doctor", "--no-probe"], env_extra=env_existing)
+        self.assertEqual(r_txt.returncode, 1)
+        self.assertEqual(snapshot(st), before)
+        self.assertEqual(self.fake_entries(), [])
 
 
 if __name__ == "__main__":
