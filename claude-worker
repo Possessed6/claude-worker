@@ -4659,7 +4659,7 @@ def _monitor_safe_num(v):
 
 
 def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset,
-                          now, extra=None):
+                          now, extra=None, generation=None):
     if not isinstance(name, str) or not name:
         return None
     metrics = state.setdefault("metrics", {})
@@ -4679,6 +4679,8 @@ def _monitor_update_metric(state, name, raw_token, unit, source, line_no, offset
         m["unit_stated"] = True
     m["count"] += 1
     at = {"source": source, "line": line_no, "offset": offset, "at": _monitor_iso(now)}
+    if generation is not None:
+        at["generation"] = generation
     if parsed and value is not None and not math.isfinite(value):
         m["nonfinite_count"] += 1
         m["last_at"] = at
@@ -4953,7 +4955,7 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
     def metric_token(name, token, unit, rule=None, check_bounds=False,
                      rule_severity="abnormal", rule_desc=None):
         mu = _monitor_update_metric(state, name, token, unit, source, line_no,
-                                    byte_offset, now)
+                                    byte_offset, now, generation=gen)
         out["recognized"] = True
         if mu is None:
             return
@@ -5024,6 +5026,10 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
                             f"physical time decreased from {prev} to {val}",
                             key_extra="time", value=val, value_raw=tok,
                             extra={"previous_value": prev})
+                state.setdefault("run_segments", []).append({
+                    "started_at": _monitor_iso(now), "source": source,
+                    "generation": gen, "reason": "time_rollback",
+                    "previous_time": prev, "new_time": val})
                 gap = _monitor_append_gap(
                     state, source, "time_rollback",
                     f"Time decreased from {prev} to {val} at line {line_no}",
@@ -5118,16 +5124,36 @@ def _monitor_process_line(cfg, state, compiled_rules, end_patterns, source, fs,
                     "fatal error marker in log", key_extra="fatal",
                     extra={"matched_text": MONITOR_FATAL_RE.search(text).group(0)})
         out["recognized"] = True
+    generic_label = None
+    generic_value_token = None
+    lm = re.match(r"^\s*([A-Za-z][A-Za-z0-9 _./()\-]{0,60}?)\s*(?:=|:)\s*([^\s,;]+)", text)
+    if lm:
+        generic_label = lm.group(1).strip()
+        generic_value_token = lm.group(2).strip().strip(",;")
     nonfinite_match = MONITOR_NONFINITE_RE.search(text)
     if nonfinite_match and not metric_nonfinite[0]:
         tok = nonfinite_match.group(0)
+        val = None
+        raw_low = tok.lower().lstrip("+-")
+        if raw_low in ("nan", "inf", "infinity"):
+            val = float("nan") if raw_low == "nan" else float("inf")
         rec_anomaly("non_finite", "critical",
-                    f"non-finite token in log: {tok}", key_extra="log_line",
-                    value=float(tok) if tok.lower().lstrip("+-") in ("nan", "inf", "infinity") else None,
-                    value_raw=tok)
+                    f"non-finite token in log: {tok}"
+                    + (f" (field={generic_label})" if generic_label else ""),
+                    key_extra=(f"label:{generic_label}" if generic_label else "log_line"),
+                    metric=generic_label, value=val, value_raw=tok)
         out["recognized"] = True
     elif metric_nonfinite[0]:
         out["recognized"] = True
+    elif generic_label and generic_value_token is not None:
+        gv, gparsed = _monitor_parse_token(generic_value_token)
+        if gparsed and gv is not None and math.isfinite(gv):
+            recovered = _monitor_recover_anomaly(
+                state, "non_finite", source, f"label:{generic_label}", now,
+                source_line={"line": line_no, "offset": byte_offset}, value=gv,
+                value_raw=generic_value_token, reason="finite value observed for same field")
+            for r in recovered:
+                out.setdefault("recovered_events", []).append(r)
     low = text.lower()
     negative = False
     if MONITOR_NEG_RE.search(text) and "non-negative" not in low and "non negative" not in low:
@@ -5207,6 +5233,9 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
         reset_for_rotation = True
         state["physical_time"] = None
         state["iteration"] = None
+        state.setdefault("run_segments", []).append({
+            "started_at": _monitor_iso(now), "source": source,
+            "generation": fs["generation"], "reason": "log_rotated"})
         gap = _monitor_append_gap(
             state, source, "log_rotated",
             f"log rotated/replaced (old inode {previous_inode}, new inode {ident}); "
@@ -5253,6 +5282,9 @@ def _monitor_check_file(cfg, state, source, compiled_rules, end_patterns, now):
         fs["partial_b64"] = ""
         state["physical_time"] = None
         state["iteration"] = None
+        state.setdefault("run_segments", []).append({
+            "started_at": _monitor_iso(now), "source": source,
+            "generation": fs["generation"], "reason": "log_truncated"})
         gap = _monitor_append_gap(
             state, source, "log_truncated",
             f"log truncated from {old_offset} to {st.st_size} bytes; starting new "
@@ -5635,6 +5667,7 @@ def _monitor_build_report(state, kind="manual", full=False, live_status=None, fo
         "read_errors": sum(int(fs.get("read_errors", 0)) for fs in files.values()),
         "recoveries": state.get("recoveries") or [],
         "pauses": state.get("pauses") or [],
+        "run_segments": (state.get("run_segments") or []),
         "monitor_restarts": state.get("recovered_count", 0),
         "coverage_note": ("incremental byte-offset reading; read ranges show covered byte "
                           "intervals; gaps record pauses/rotation/truncation/time rollback/missing periods"),
@@ -6876,36 +6909,70 @@ def _monitor_latest_report(root, state):
     return None
 
 
+def _monitor_acquire_start_lock(mid):
+    _monitor_require_safe_dir(STATE_DIR, create=True)
+    _monitor_require_safe_dir(STATE_DIR / "monitors", create=True)
+    path = STATE_DIR / "monitors" / f".start-{mid}.lock"
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _monitor_release_start_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def cmd_monitor_start(args, cfg):
     spec = _monitor_build_spec_from_args(args, cfg)
     mid = spec["id"]
-    root = _monitor_root(mid)
-    if root.exists() or os.path.lexists(str(root)):
-        state = None
-        try:
-            state = _monitor_load_state(root)
-        except Exception:
-            pass
-        if state is not None:
-            alive = _monitor_daemon_alive(root)
-            raise WorkerError(
-                "MONITOR_EXISTS",
-                f"monitor {mid} already exists (status={_monitor_effective_status(state, alive)}); "
-                "use monitor status/report/resume/recover or choose a new id")
-        raise WorkerError("MONITOR_EXISTS", f"monitor path already exists: {root}")
-    root = _monitor_ensure_root(mid)
-    rules_spec = _monitor_load_rules(spec.get("rules_path"), cfg)
-    state = _monitor_initial_state(spec)
-    state["rule_metric_names"] = [r["name"] for r in rules_spec.get("metrics") or []]
-    _monitor_atomic_write_json(_monitor_spec_path(root), spec)
-    _monitor_save_state(root, state)
-    st, proc = _monitor_launch_daemon(spec, root)
-    obj = _monitor_status_dict(st, root, _monitor_daemon_alive(root))
-    obj["ok"] = True
-    obj["pid"] = proc.pid
-    obj["monitor_id"] = mid
-    obj["report_seq"] = st.get("report_seq")
-    obj["outbox_seq"] = st.get("outbox_seq")
+    guard_fd = _monitor_acquire_start_lock(mid)
+    try:
+        root = _monitor_root(mid)
+        if root.exists() or os.path.lexists(str(root)):
+            state = None
+            try:
+                state = _monitor_load_state(root)
+            except Exception:
+                pass
+            if state is not None:
+                alive = _monitor_daemon_alive(root)
+                raise WorkerError(
+                    "MONITOR_EXISTS",
+                    f"monitor {mid} already exists (status={_monitor_effective_status(state, alive)}); "
+                    "use monitor status/report/resume/recover or choose a new id")
+            raise WorkerError("MONITOR_EXISTS", f"monitor path already exists: {root}")
+        root = _monitor_ensure_root(mid)
+        rules_spec = _monitor_load_rules(spec.get("rules_path"), cfg)
+        state = _monitor_initial_state(spec)
+        state["rule_metric_names"] = [r["name"] for r in rules_spec.get("metrics") or []]
+        _monitor_atomic_write_json(_monitor_spec_path(root), spec)
+        _monitor_save_state(root, state)
+        st, proc = _monitor_launch_daemon(spec, root)
+        obj = _monitor_status_dict(st, root, _monitor_daemon_alive(root))
+        obj["ok"] = True
+        obj["pid"] = proc.pid
+        obj["monitor_id"] = mid
+        obj["report_seq"] = st.get("report_seq")
+        obj["outbox_seq"] = st.get("outbox_seq")
+    finally:
+        _monitor_release_start_lock(guard_fd)
     text = (f"monitor {mid} started pid={proc.pid} status={obj['status']} "
             f"interval={spec['interval_s']}s report_interval={spec['report_interval_s']}s\n"
             f"logs: {', '.join(spec['logs'])}\n"
@@ -7165,10 +7232,21 @@ def cmd_monitor_resume(args, cfg):
         if state.get("status") in ("finished", "stopped", "failed"):
             raise WorkerError("MONITOR_BUSY",
                               f"monitor {mid} is terminal ({state.get('status')}); cannot resume")
-        st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
-        state = st
-        alive = _monitor_daemon_alive(root)
-        was_paused = bool(state.get("paused"))
+        guard_fd = _monitor_acquire_start_lock(mid)
+        try:
+            state = _monitor_load_state(root)
+            if _monitor_daemon_alive(root):
+                alive = True
+            else:
+                if state.get("status") in ("finished", "stopped", "failed"):
+                    raise WorkerError("MONITOR_BUSY",
+                                      f"monitor {mid} is terminal ({state.get('status')}); cannot resume")
+                st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
+                state = st
+                alive = _monitor_daemon_alive(root)
+                was_paused = bool(state.get("paused"))
+        finally:
+            _monitor_release_start_lock(guard_fd)
     wait_s = 5.0
     if getattr(args, "wait", None) is not None:
         _validate_cli_number(args.wait, "--wait", allow_zero=True)
@@ -7218,10 +7296,23 @@ def cmd_monitor_recover(args, cfg):
             results.append({"ok": True, "monitor_id": mid, "action": "terminal",
                             "status": state.get("status")})
             continue
-        st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
-        results.append({"ok": True, "monitor_id": mid, "action": "recovered",
-                        "pid": proc.pid,
-                        "status": _monitor_effective_status(st, _monitor_daemon_alive(root))})
+        guard_fd = _monitor_acquire_start_lock(mid)
+        try:
+            state = _monitor_load_state(root)
+            if _monitor_daemon_alive(root):
+                results.append({"ok": True, "monitor_id": mid, "action": "already_running",
+                                "status": state.get("status")})
+                continue
+            if state.get("status") in ("finished", "stopped", "failed"):
+                results.append({"ok": True, "monitor_id": mid, "action": "terminal",
+                                "status": state.get("status")})
+                continue
+            st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
+            results.append({"ok": True, "monitor_id": mid, "action": "recovered",
+                            "pid": proc.pid,
+                            "status": _monitor_effective_status(st, _monitor_daemon_alive(root))})
+        finally:
+            _monitor_release_start_lock(guard_fd)
     obj = {"ok": True, "count": len(results), "results": results}
     text = "\n".join(f"{r.get('monitor_id')}: {r.get('action', 'ERROR')} "
                      f"status={r.get('status')} {r.get('error', '')}" for r in results)
