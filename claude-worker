@@ -190,28 +190,123 @@ def _first_lone_surrogate(value):
     return None
 
 
-def _extract_event_session_identity(msg, current_sid=None):
-    """Return (raw_session_id_or_None, problem_or_None) for an event dict."""
-    if not isinstance(msg, dict):
-        return None, None
-    values = []
-    for key in ("session_id", "sessionId"):
-        if key not in msg:
+SESSION_ID_KEYS = ("session_id", "sessionId")
+IDENTITY_JSON_KEYS = ("session_id", "sessionId", "call_id", "_claude_worker_call_id")
+
+
+def _extract_identity_fields(obj, current_sid=None, subject="事件"):
+    """Unified session identity resolution.
+
+    Returns (sid_or_None, problem_or_None, field_or_None, kind_or_None).
+    Historical records may omit both fields or use either historical alias;
+    explicit null/empty values are treated as absent. Non-string values and
+    contradictory aliases are rejected. If current_sid is given, a non-matching
+    value is rejected.
+    """
+    if not isinstance(obj, dict):
+        return None, None, None, None
+    raw = {}
+    for key in SESSION_ID_KEYS:
+        if key not in obj:
             continue
-        v = msg.get(key)
+        v = obj.get(key)
         if v is None or v == "":
             continue
         if not isinstance(v, str):
-            return None, f"事件 {key} 字段类型非法"
-        values.append(v)
-    if not values:
-        return None, None
-    if len(set(values)) > 1:
-        return None, "事件 session_id 与 sessionId 字段矛盾"
-    ev_sid = values[0]
-    if current_sid and ev_sid != current_sid:
-        return ev_sid, "事件 session_id 与当前会话不一致"
-    return ev_sid, None
+            return None, f"{subject} {key} 字段类型非法", key, "invalid_type"
+        raw[key] = v
+    if not raw:
+        return None, None, None, None
+    vals = set(raw.values())
+    if len(vals) > 1:
+        return None, f"{subject} session_id 与 sessionId 字段矛盾", "sessionId", "alias_conflict"
+    sid_value = next(iter(vals))
+    if current_sid and sid_value != current_sid:
+        field = "session_id" if "session_id" in raw else "sessionId"
+        return sid_value, f"{subject} session_id 与当前会话不一致", field, "session_mismatch"
+    return sid_value, None, None, None
+
+
+def _extract_event_session_identity(msg, current_sid=None):
+    """Return (raw_session_id_or_None, problem_or_None) for an event dict."""
+    sid_value, problem, _field, _kind = _extract_identity_fields(
+        msg, current_sid=current_sid, subject="事件")
+    return sid_value, problem
+
+
+def _extract_call_session_identity(rec, current_sid=None):
+    return _extract_identity_fields(rec, current_sid=current_sid, subject="调用记录")
+
+
+def _json_loads_collect_identity_dups(text):
+    """json.loads while collecting duplicate identity keys in any object."""
+    dups = []
+
+    def hook(pairs):
+        d = {}
+        seen = set()
+        for k, v in pairs:
+            if isinstance(k, str) and k in IDENTITY_JSON_KEYS and k in seen:
+                dups.append(k)
+            seen.add(k)
+            d[k] = v
+        return d
+
+    obj = json.loads(text, object_pairs_hook=hook)
+    return obj, sorted(set(dups))
+
+
+def _json_top_level_key_lines(text):
+    """Best-effort physical line map for top-level JSON object keys."""
+    lines = {}
+    i = 0
+    n = len(text)
+    line = 1
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            start = i
+            start_line = line
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == '"':
+                    j += 1
+                    break
+                if c == "\n":
+                    line += 1
+                j += 1
+            token = text[start:j]
+            k = j
+            while k < n and text[k] in " \t\r\n":
+                if text[k] == "\n":
+                    line += 1
+                k += 1
+            if depth == 1 and k < n and text[k] == ":":
+                try:
+                    key = json.loads(token)
+                except Exception:
+                    key = None
+                if isinstance(key, str):
+                    lines.setdefault(key, []).append(start_line)
+            i = j
+            continue
+        if ch in "{[":
+            depth += 1
+            i += 1
+            continue
+        if ch in "}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == "\n":
+            line += 1
+        i += 1
+    return lines
 
 
 def sanitize_json_value(value):
@@ -1370,11 +1465,18 @@ def iter_jsonl_records(path, diagnostics=None):
                         detail=f"{e.reason} at byte {e.start} of line"))
                 continue
             try:
-                obj = json.loads(text)
+                obj, identity_dups = _json_loads_collect_identity_dups(text)
             except Exception as e:
                 kind = "truncated_tail" if not terminated else "json_error"
                 if diagnostics is not None:
                     diagnostics.append(_jsonl_diag(path, lineno, kind, e))
+                continue
+            if identity_dups:
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(
+                        path, lineno, "duplicate_identity_key",
+                        detail="duplicate identity key(s): " + ", ".join(identity_dups),
+                        error_name="DuplicateIdentityKey"))
                 continue
             cp = _first_lone_surrogate(obj)
             if cp is not None:
@@ -1438,63 +1540,147 @@ def session_meta_path(sid):
     return STATE_DIR / "sessions" / f"{sid}.json"
 
 
-def inspect_session_meta(sid):
-    """Return (meta_or_None, problem_or_None, exists_bool) with identity checks."""
+def _meta_detail(path, line, problem, extra=None):
+    d = {"file": _sanitize_text(str(path)), "line": line, "problem": _sanitize_text(problem)}
+    if extra:
+        d.update(extra)
+    return d
+
+
+def inspect_session_meta_detail(sid):
+    """Return (meta_or_None, problem_or_None, exists_bool, detail_dict_or_None)."""
     p = session_meta_path(sid)
     try:
         st = os.lstat(str(p))
     except FileNotFoundError:
-        return None, None, False
+        return None, None, False, None
     except OSError as e:
-        return None, _sanitize_text(f"cannot stat session metadata {p}: {e}"), True
+        msg = f"cannot stat session metadata {p}: {e}"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     if stat.S_ISLNK(st.st_mode):
-        return None, _sanitize_text(f"refusing symlinked session metadata: {p}"), True
+        msg = f"refusing symlinked session metadata: {p}"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     if not stat.S_ISREG(st.st_mode):
-        return None, _sanitize_text(f"session metadata is not a regular file: {p}"), True
+        msg = f"session metadata is not a regular file: {p}"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     try:
         raw = p.read_text(encoding="utf-8")
     except UnicodeDecodeError as e:
-        return None, _sanitize_text(
-            f"session metadata {p} is not valid UTF-8: {e.reason} at byte {e.start}"), True
+        msg = f"session metadata {p} is not valid UTF-8: {e.reason} at byte {e.start}"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     except OSError as e:
-        return None, _sanitize_text(f"cannot read session metadata {p}: {e}"), True
+        msg = f"cannot read session metadata {p}: {e}"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     try:
-        data = json.loads(raw)
+        data, identity_dups = _json_loads_collect_identity_dups(raw)
     except Exception:
-        return None, _sanitize_text(f"session metadata {p} is not valid JSON"), True
+        msg = f"session metadata {p} is not valid JSON"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
+    key_lines = _json_top_level_key_lines(raw)
+    if identity_dups:
+        dup_lines = []
+        for key in identity_dups:
+            dup_lines.extend(key_lines.get(key, []))
+        line = max(dup_lines) if dup_lines else None
+        loc = f" at line {line}" if line is not None else " (line unknown)"
+        msg = (f"session metadata {p}{loc} has duplicate identity key(s): "
+               + ", ".join(identity_dups))
+        return None, _sanitize_text(msg), True, _meta_detail(
+            p, line, msg, {"kind": "duplicate_identity_key",
+                           "fields": identity_dups})
     if _first_lone_surrogate(data) is not None:
-        return None, _sanitize_text(f"session metadata {p} contains invalid Unicode"), True
+        msg = f"session metadata {p} contains invalid Unicode"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
     if not isinstance(data, dict):
-        return None, _sanitize_text(f"session metadata {p} is not a JSON object"), True
-    if "session_id" in data:
-        msid = data.get("session_id")
-        if not isinstance(msid, str) or not msid:
-            return None, _sanitize_text(
-                f"session metadata {p} has invalid session_id field"), True
+        msg = f"session metadata {p} is not a JSON object"
+        return None, _sanitize_text(msg), True, _meta_detail(p, None, msg)
+    raw_ids = {}
+    for key in SESSION_ID_KEYS:
+        if key not in data:
+            continue
+        v = data.get(key)
+        if v is None or v == "":
+            continue
+        if not isinstance(v, str):
+            ln = (key_lines.get(key) or [None])[0]
+            loc = f" at line {ln}" if ln is not None else " (line unknown)"
+            msg = f"session metadata {p}{loc} has invalid {key} field"
+            return None, _sanitize_text(msg), True, _meta_detail(
+                p, ln, msg, {"kind": "invalid_identity_type", "fields": [key]})
+        raw_ids[key] = v
+    if len(set(raw_ids.values())) > 1:
+        lines_info = []
+        for key in SESSION_ID_KEYS:
+            if key in raw_ids:
+                ln = (key_lines.get(key) or [None])[0]
+                lines_info.append(f"{key} (line {ln if ln is not None else 'unknown'})")
+        if "session_id" in raw_ids and raw_ids["session_id"] == sid and "sessionId" in raw_ids:
+            bad_key = "sessionId"
+        elif "session_id" in raw_ids:
+            bad_key = "session_id"
+        else:
+            bad_key = "sessionId"
+        line = (key_lines.get(bad_key) or [None])[0]
+        msg = (f"session metadata {p} session_id contradicts sessionId: "
+               + ", ".join(lines_info))
+        return None, _sanitize_text(msg), True, _meta_detail(
+            p, line, msg, {"kind": "alias_conflict", "fields": ["session_id", "sessionId"]})
+    if raw_ids:
+        msid = next(iter(raw_ids.values()))
         if msid != sid:
-            return None, _sanitize_text(
-                f"session metadata {p} session_id contradicts requested session"), True
-    if not isinstance(data.get("original_cwd"), str) or not data.get("original_cwd"):
-        return None, _sanitize_text(
-            f"session metadata {p} has invalid or missing original_cwd"), True
-    return data, None, True
+            key = "session_id" if "session_id" in raw_ids else "sessionId"
+            ln = (key_lines.get(key) or [None])[0]
+            loc = f" at line {ln}" if ln is not None else " (line unknown)"
+            msg = (f"session metadata {p}{loc}: {key} contradicts requested session "
+                   f"(session_id mismatch)")
+            return None, _sanitize_text(msg), True, _meta_detail(
+                p, ln, msg, {"kind": "session_mismatch", "fields": [key]})
+    ocwd = data.get("original_cwd")
+    if not isinstance(ocwd, str) or not ocwd:
+        ln = (key_lines.get("original_cwd") or [None])[0]
+        loc = f" at line {ln}" if ln is not None else " (line unknown)"
+        msg = f"session metadata {p}{loc} has invalid or missing original_cwd"
+        return None, _sanitize_text(msg), True, _meta_detail(
+            p, ln, msg, {"kind": "invalid_original_cwd", "fields": ["original_cwd"]})
+    if "\x00" in ocwd or not os.path.isabs(ocwd):
+        ln = (key_lines.get("original_cwd") or [None])[0]
+        loc = f" at line {ln}" if ln is not None else " (line unknown)"
+        msg = (f"session metadata {p}{loc} has invalid original_cwd "
+               f"(must be an absolute path without NUL bytes)")
+        return None, _sanitize_text(msg), True, _meta_detail(
+            p, ln, msg, {"kind": "invalid_original_cwd", "fields": ["original_cwd"]})
+    return data, None, True, None
+
+
+def inspect_session_meta(sid):
+    """Return (meta_or_None, problem_or_None, exists_bool) with identity checks."""
+    data, problem, exists, _detail = inspect_session_meta_detail(sid)
+    return data, problem, exists
+
+
+def _meta_diagnostic(sid, detail):
+    p = session_meta_path(sid)
+    line = detail.get("line") if detail else None
+    msg = detail.get("problem") if detail else "invalid session metadata"
+    return {
+        "file": _sanitize_text(str(p)),
+        "line": line,
+        "kind": detail.get("kind", "session_meta_invalid") if detail else "session_meta_invalid",
+        "error": "SessionMetaInvalid",
+        "message": _sanitize_text(msg),
+        **({"fields": detail.get("fields")} if detail and detail.get("fields") else {}),
+    }
 
 
 def load_session_meta(sid, diagnostics=None):
-    data, problem, _exists = inspect_session_meta(sid)
+    data, problem, _exists, detail = inspect_session_meta_detail(sid)
     if problem and diagnostics is not None:
-        diagnostics.append({
-            "file": _sanitize_text(str(session_meta_path(sid))),
-            "line": 1,
-            "kind": "session_meta_invalid",
-            "error": "SessionMetaInvalid",
-            "message": _sanitize_text(problem),
-        })
+        diagnostics.append(_meta_diagnostic(sid, detail))
     return data
 
 
 def require_valid_session_meta(sid):
-    data, problem, exists = inspect_session_meta(sid)
+    data, problem, exists, _detail = inspect_session_meta_detail(sid)
     if exists and problem:
         raise WorkerError("AUDIT_ERROR", problem)
     return data
@@ -1565,15 +1751,44 @@ def first_cwd_from_events(sid):
                 })
                 continue
             cwd = msg.get("cwd")
-            found = cwd if isinstance(cwd, str) and cwd else None
-            break
+            if isinstance(cwd, str) and cwd and os.path.isabs(cwd) and "\x00" not in cwd:
+                found = cwd
+                break
+            if isinstance(cwd, str) and cwd:
+                diags.append({
+                    "file": _sanitize_text(str(p)),
+                    "line": lineno,
+                    "kind": "invalid_cwd",
+                    "error": "InvalidCwd",
+                    "message": _sanitize_text(
+                        f"{p} line {lineno}: refusing relative/invalid init cwd"),
+                })
     if diags:
         emit_audit_diagnostics(diags)
     return found
 
 
-def cwd_from_calls(sid):
-    recs = [r for r in read_call_records() if r.get("session_id") == sid and isinstance(r.get("cwd"), str)]
+def cwd_from_calls(sid, diagnostics=None):
+    recs = []
+    own_diags = [] if diagnostics is None else diagnostics
+    for lineno, rec in read_call_records_with_lines(own_diags):
+        csid, problem, field, kind = _extract_call_session_identity(rec, sid)
+        if problem:
+            own_diags.append({
+                "file": _sanitize_text(str(STATE_DIR / "calls.jsonl")),
+                "line": lineno,
+                "kind": "session_mismatch" if kind == "session_mismatch" else kind or "session_mismatch",
+                "error": "CallIdentityMismatch",
+                "message": _sanitize_text(
+                    f"{STATE_DIR / 'calls.jsonl'} line {lineno}: {problem}"
+                    + (f" (field={field})" if field else "")),
+            })
+            continue
+        if csid == sid and isinstance(rec.get("cwd"), str):
+            if rec["cwd"] and os.path.isabs(rec["cwd"]) and "\x00" not in rec["cwd"]:
+                recs.append(rec)
+    if diagnostics is None and own_diags:
+        emit_audit_diagnostics(own_diags)
     for r in recs:
         if r.get("resume_of") in (None, "", False):
             return r["cwd"]
