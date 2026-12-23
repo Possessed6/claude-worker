@@ -3273,6 +3273,210 @@ class TestReliabilityV128(Base):
         self.assertEqual(sj["call_results"][0]["association_source"],
                          "legacy_inferred")
 
+    def test_p0_5_corrupt_boundary_breaks_inheritance_and_equal_legacy_swap(self):
+        sid = "14051405-1111-2222-3333-444444444444"
+
+        def run_show(st, env):
+            return self.strict_json(self.run_cw(["show", sid, "--json"],
+                                                env_extra=env).stdout)
+
+        base_call = {"call_id": "A", "caller": "x", "cwd": str(self.dirA),
+                     "task": "T", "session_id": sid, "ok": True,
+                     "is_error": False, "result_chars": 2}
+        init_a = json.dumps({"type": "system", "subtype": "init",
+                             "cwd": str(self.dirA), "session_id": sid,
+                             "tools": [], "_claude_worker_call_id": "A"})
+        rb = json.dumps({"type": "result", "is_error": False, "result": "RB",
+                         "session_id": sid})
+        corrupt_variants = {
+            "duplicate_identity_key_init": (
+                ('{"type":"system","subtype":"init","cwd":"%s",'
+                 f'"session_id":"{sid}","session_id":"{sid}",'
+                 '"_claude_worker_call_id":"B"}' % str(self.dirA)).encode("utf-8")),
+            "invalid_utf8_init_like": (
+                b'{"type":"system","subtype":"init","cwd":"/tmp/x","note":"bad\xff",'
+                + b'"session_id":"' + sid.encode() + b'"}' ),
+            "truncated_json_init_like": (
+                '{"type":"system","subtype":"init","cwd":"/tmp/x",'
+                '"session_id":"' + sid + '"').encode("utf-8"),
+        }
+        for name, corrupt in corrupt_variants.items():
+            with self.subTest(case=name):
+                st, env = self.make_state(f"v140_p05_{name}")
+                (st / "calls.jsonl").write_text(json.dumps(base_call) + "\n",
+                                                encoding="utf-8")
+                (st / "events" / f"{sid}.jsonl").write_bytes(
+                    (init_a + "\n").encode() + corrupt + b"\n" + (rb + "\n").encode())
+                sj = run_show(st, env)
+                self.assertEqual(sj["results"], ["RB"])
+                cr = sj["call_results"][0]
+                self.assertEqual(cr["status"], "uncertain")
+                self.assertIsNone(cr["result"])
+                self.assertFalse(cr["verified"])
+                self.assertEqual(len(sj["unassigned_results"]), 1)
+                u = sj["unassigned_results"][0]
+                self.assertEqual(u["result"], "RB")
+                self.assertFalse(u["verified"])
+                self.assertIn("corrupt_boundary" if False else "无法可靠关联", u["reason"])
+                self.assertTrue(any(d.get("boundary_effect") ==
+                                    "init_call_id_inheritance_interrupted"
+                                    for d in sj.get("diagnostics", [])))
+
+        # legal control: clean init/result inheritance still matches
+        st, env = self.make_state("v140_p05_legal_control")
+        (st / "calls.jsonl").write_text(json.dumps(base_call) + "\n", encoding="utf-8")
+        (st / "events" / f"{sid}.jsonl").write_text(
+            (init_a + "\n" +
+             json.dumps({"type": "result", "is_error": False, "result": "RA",
+                         "session_id": sid}) + "\n"), encoding="utf-8")
+        sj = run_show(st, env)
+        self.assertEqual(sj["call_results"][0]["status"], "matched")
+        self.assertEqual(sj["call_results"][0]["result"], "RA")
+        self.assertTrue(sj["call_results"][0]["verified"])
+        self.assertEqual(sj["call_results"][0]["association_source"],
+                         "init_call_id_inherited")
+
+        # equal-length legacy segments swapped: evidence admits both mappings
+        calls = [
+            {"call_id": "c1", "caller": "x", "cwd": str(self.dirA), "task": "T1",
+             "session_id": sid, "ok": True, "is_error": False, "result_chars": 2},
+            {"call_id": "c2", "caller": "x", "cwd": str(self.dirA), "task": "T2",
+             "session_id": sid, "ok": True, "is_error": False, "result_chars": 2},
+        ]
+        for swapped in (False, True):
+            with self.subTest(legacy_swapped=swapped):
+                st, env = self.make_state(f"v140_p05_legacy_swap_{swapped}")
+                (st / "calls.jsonl").write_text(
+                    "\n".join(json.dumps(c) for c in calls) + "\n", encoding="utf-8")
+                (st / "sessions" / f"{sid}.json").write_text(json.dumps({
+                    "session_id": sid, "original_cwd": str(self.dirA),
+                    "call_ids": ["c1", "c2"]}), encoding="utf-8")
+                segs = [
+                    [{"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                      "session_id": sid, "tools": []},
+                     {"type": "result", "is_error": False, "result": "RA",
+                      "session_id": sid}],
+                    [{"type": "system", "subtype": "init", "cwd": str(self.dirA),
+                      "session_id": sid, "tools": []},
+                     {"type": "result", "is_error": False, "result": "RB",
+                      "session_id": sid}],
+                ]
+                if swapped:
+                    segs = [segs[1], segs[0]]
+                flat = segs[0] + segs[1]
+                (st / "events" / f"{sid}.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in flat) + "\n", encoding="utf-8")
+                sj = run_show(st, env)
+                self.assertEqual([x["status"] for x in sj["call_results"]],
+                                 ["uncertain", "uncertain"])
+                self.assertTrue(all(not x["verified"] for x in sj["call_results"]))
+                self.assertEqual(sorted(u["result"] for u in sj["unassigned_results"]),
+                                 ["RA", "RB"])
+                self.assertTrue(all(not u["verified"] for u in sj["unassigned_results"]))
+                self.assertTrue(any(d["kind"] == "result_conflict"
+                                    for d in sj.get("diagnostics", [])))
+
+        # equal-length legacy segments with unique length/cwd evidence still match
+        st, env = self.make_state("v140_p05_legacy_unique")
+        calls_u = [dict(calls[0]), dict(calls[1])]
+        calls_u[1]["result_chars"] = 3
+        (st / "calls.jsonl").write_text(
+            "\n".join(json.dumps(c) for c in calls_u) + "\n", encoding="utf-8")
+        (st / "sessions" / f"{sid}.json").write_text(json.dumps({
+            "session_id": sid, "original_cwd": str(self.dirA),
+            "call_ids": ["c1", "c2"]}), encoding="utf-8")
+        flat = [
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "result": "RA",
+             "session_id": sid},
+            {"type": "system", "subtype": "init", "cwd": str(self.dirA),
+             "session_id": sid, "tools": []},
+            {"type": "result", "is_error": False, "result": "RBB",
+             "session_id": sid},
+        ]
+        (st / "events" / f"{sid}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in flat) + "\n", encoding="utf-8")
+        sj = run_show(st, env)
+        self.assertEqual([x["status"] for x in sj["call_results"]],
+                         ["matched", "matched"])
+        self.assertEqual([x["result"] for x in sj["call_results"]], ["RA", "RBB"])
+
+    def test_p2_1_multiline_meta_physical_lines_nested_arrays_and_newlines(self):
+        sid = "14021402-1111-2222-3333-444444444444"
+        other = "14021403-1111-2222-3333-444444444444"
+        for nl_name, nl in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+            with self.subTest(newline=nl_name):
+                st, env = self.make_state(f"v140_p21_{nl_name}")
+                mp = st / "sessions" / f"{sid}.json"
+                lines = [
+                    "{",
+                    '  "add_dirs": [',
+                    '    "/tmp/a",',
+                    '    {"nested": [1, 2, {"u": "\\u4e2d\\u6587"}]},',
+                    '    "/tmp/b"',
+                    "  ],",
+                    f'  "session_id": "{other}",',
+                    f'  "original_cwd": "{self.dirA}"',
+                    "}",
+                ]
+                mp.write_bytes((nl.join(lines) + nl).encode("utf-8"))
+                self.assertEqual(mp.read_bytes().decode("utf-8").split(nl)[6],
+                                 f'  "session_id": "{other}",')
+                (st / "events" / f"{sid}.jsonl").write_text(
+                    json.dumps({"type": "system", "subtype": "init",
+                                "cwd": str(self.dirA), "session_id": sid,
+                                "tools": []}) + "\n", encoding="utf-8")
+                r = self.run_cw(["show", sid, "--json"], env_extra=env)
+                sj = self.strict_json(r.stdout)
+                self.assertIsNone(sj["meta"])
+                md = [x for x in sj.get("diagnostics", [])
+                      if x.get("kind") == "session_meta_invalid"][0]
+                self.assertEqual(md["line"], 7)
+                self.assertIn("line 7", md["message"])
+                rr = self.run_cw(["resume", sid, "ECHO:x"], env_extra=env)
+                self.assertEqual(rr.returncode, 2)
+                self.assertEqual(self.parse(rr)["error_code"], "AUDIT_ERROR")
+                self.assertEqual(len(self.fake_entries()), 0)
+        # duplicate identity key after nested array: exact duplicate line
+        st, env = self.make_state("v140_p21_dup")
+        mp = st / "sessions" / f"{sid}.json"
+        lines = [
+            "{",
+            '  "add_dirs": [',
+            '    ["nested", ["deep", {"k": "v"}]]',
+            "  ],",
+            f'  "session_id": "{sid}",',
+            f'  "session_id": "{sid}",',
+            f'  "original_cwd": "{self.dirA}"',
+            "}",
+        ]
+        mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (st / "events" / f"{sid}.jsonl").write_text("", encoding="utf-8")
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        md = [x for x in sj.get("diagnostics", [])
+              if x.get("kind") == "session_meta_invalid"][0]
+        self.assertEqual(md["line"], 6)
+        self.assertIn("line 6", md["message"])
+        # escaped field name / whitespace before identity field
+        st, env = self.make_state("v140_p21_escape")
+        mp = st / "sessions" / f"{sid}.json"
+        lines = [
+            "{",
+            '  "add_dirs": [',
+            '    "/tmp/x"',
+            "  ],",
+            '  "session\\u005fid": "' + sid + '",',
+            '  "original_cwd": "' + str(self.dirA) + '"',
+            "}",
+        ]
+        mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        sj = self.strict_json(self.run_cw(["show", sid, "--json"],
+                                          env_extra=env).stdout)
+        self.assertIsNotNone(sj["meta"])
+        self.assertFalse(sj.get("diagnostics"))
+
     def test_event_writer_new_file_flock_failure_leaves_no_empty_file(self):
         st = self.home / "v128_flock_new"
         m = load_module(self.home, state=st)
