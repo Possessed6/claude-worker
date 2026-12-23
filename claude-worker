@@ -1115,21 +1115,100 @@ def append_call_record(cfg, rec):
                 pass
 
 
-def read_call_records():
+def _jsonl_diag(path, lineno, kind, exc=None, detail=None):
+    if isinstance(exc, json.JSONDecodeError):
+        err_name = type(exc).__name__
+        desc = f"{exc.msg} at column {exc.colno}"
+    elif exc is not None:
+        err_name = type(exc).__name__
+        desc = detail if detail is not None else (str(exc) or err_name)
+    else:
+        err_name = "InvalidRecord"
+        desc = detail or "invalid record"
+    if lineno is None:
+        message = f"{path}: {kind}: {err_name}: {desc}"
+    elif kind == "truncated_tail":
+        message = (f"{path} line {lineno}: incomplete final JSON record "
+                   f"(possibly truncated or still being appended; {err_name}: {desc})")
+    elif kind == "invalid_record_type":
+        message = f"{path} line {lineno}: invalid JSONL record type ({err_name}: {desc})"
+    else:
+        message = f"{path} line {lineno}: invalid JSON record ({err_name}: {desc})"
+    return {"file": str(path), "line": lineno, "kind": kind,
+            "error": err_name, "message": message}
+
+
+def iter_jsonl_records(path, diagnostics=None):
+    """Yield (physical_lineno, dict_record) from a JSONL file.
+
+    Uses text IO's physical newline handling (LF/CRLF/CR) only, never
+    str.splitlines(), so U+2028/U+2029/U+0085 inside JSON strings stay intact.
+    Malformed lines are skipped and reported without echoing line content.
+    """
+    path = Path(path)
+    try:
+        fh = open(path, "r", encoding="utf-8", errors="replace", newline=None)
+    except OSError as e:
+        if diagnostics is not None:
+            diagnostics.append(_jsonl_diag(path, None, "read_error", e))
+        return
+    with fh:
+        lineno = 0
+        while True:
+            try:
+                raw = fh.readline()
+            except OSError as e:
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(path, lineno + 1, "read_error", e))
+                break
+            if raw == "":
+                break
+            lineno += 1
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception as e:
+                kind = "truncated_tail" if not raw.endswith(("\n", "\r")) else "json_error"
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(path, lineno, kind, e))
+                continue
+            if not isinstance(obj, dict):
+                if diagnostics is not None:
+                    diagnostics.append(_jsonl_diag(
+                        path, lineno, "invalid_record_type",
+                        detail=f"expected JSON object, got {type(obj).__name__}"))
+                continue
+            yield lineno, obj
+
+
+def _dedupe_diagnostics(diagnostics):
+    out = []
+    seen = set()
+    for d in diagnostics or []:
+        key = (d.get("file"), d.get("line"), d.get("kind"), d.get("error"), d.get("message"))
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def emit_audit_diagnostics(diagnostics):
+    for d in _dedupe_diagnostics(diagnostics):
+        print(f"claude-worker: audit warning: {d.get('message', '')}", file=sys.stderr)
+
+
+def read_call_records(diagnostics=None):
     idx = STATE_DIR / "calls.jsonl"
     if not idx.is_file():
         return []
+    own = diagnostics is None
+    diags = [] if own else diagnostics
     out = []
-    for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
+    for _lineno, rec in iter_jsonl_records(idx, diags):
+        out.append(rec)
+    if own and diags:
+        emit_audit_diagnostics(diags)
     return out
 
 
@@ -1197,21 +1276,16 @@ def first_cwd_from_events(sid):
     p = STATE_DIR / "events" / f"{sid}.jsonl"
     if not p.is_file() or p.is_symlink():
         return None
-    try:
-        with open(p, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(msg, dict) and msg.get("type") == "system" and msg.get("subtype") == "init":
-                    cwd = msg.get("cwd")
-                    if isinstance(cwd, str) and cwd:
-                        return cwd
-                    return None
-    except OSError:
-        return None
-    return None
+    diags = []
+    found = None
+    for _lineno, msg in iter_jsonl_records(p, diags):
+        if msg.get("type") == "system" and msg.get("subtype") == "init":
+            cwd = msg.get("cwd")
+            found = cwd if isinstance(cwd, str) and cwd else None
+            break
+    if diags:
+        emit_audit_diagnostics(diags)
+    return found
 
 
 def cwd_from_calls(sid):
@@ -1298,11 +1372,14 @@ def strip_thinking(obj, keep=False):
     return obj
 
 
-def prepare_event_line(msg, cfg):
+def prepare_event_line(msg, cfg, call_id=None):
     keep_think = bool(cfg.get("log_thinking"))
     obj = strip_thinking(msg, keep_think)
     obj = redact_obj(obj)
     obj = truncate_obj(obj, int(cfg.get("event_str_max_chars", 16384)))
+    if call_id and isinstance(obj, dict):
+        obj = dict(obj)
+        obj.setdefault("_claude_worker_call_id", call_id)
     line = dumps_json(obj, ensure_ascii=False)
     line_max = int(cfg.get("event_line_max_kb", 64)) * 1024
     if len(line.encode("utf-8")) > line_max:
@@ -1312,6 +1389,8 @@ def prepare_event_line(msg, cfg):
             "original_bytes": len(dumps_json(msg, ensure_ascii=False).encode("utf-8")),
             "preview": line[:2000],
         }
+        if call_id:
+            synth["_claude_worker_call_id"] = call_id
         line = dumps_json(redact_obj(synth), ensure_ascii=False)
     return line
 
@@ -2026,6 +2105,7 @@ def do_call(args, cfg, task, resume_sid=None):
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     event_writer.write(dumps_json({"type": "raw_stdout",
+                                                   "_claude_worker_call_id": call_id,
                                                    "text": truncate_text(redact_text(line), 4000)},
                                                   ensure_ascii=False), sid_hint=sid)
                     continue
@@ -2039,7 +2119,7 @@ def do_call(args, cfg, task, resume_sid=None):
                     continue  # heartbeat only; not logged
                 if is_progress_event(msg):
                     last_progress = time.monotonic()
-                ev_line = prepare_event_line(msg, cfg)
+                ev_line = prepare_event_line(msg, cfg, call_id=call_id)
                 hint = sid or (msg.get("session_id") if isinstance(msg, dict) else None)
                 event_writer.write(ev_line, sid_hint=hint)
                 handle_msg(msg)
@@ -2262,7 +2342,220 @@ def validate_session_arg(s):
     return s
 
 
-def all_known_sessions():
+def _validate_legacy_pair(call, entry, init=None, require_evidence=False):
+    checks = 0
+    if not isinstance(call, dict):
+        return False, "调用记录无效"
+    entry_err = entry.get("is_error")
+    call_err = call.get("is_error")
+    if isinstance(entry_err, bool) and isinstance(call_err, bool):
+        if entry_err != call_err:
+            return False, f"is_error 不一致（事件 {entry_err}，调用记录 {call_err}）"
+        checks += 1
+    call_ok = call.get("ok")
+    if isinstance(call_ok, bool) and isinstance(entry_err, bool):
+        if call_ok and entry_err:
+            return False, "调用记录为成功但 result.is_error=true"
+        if call_ok == (not entry_err):
+            checks += 1
+    rc = call.get("result_chars")
+    text_len = len(entry.get("text", ""))
+    if type(rc) is int and rc >= 0:
+        if text_len != rc:
+            return False, f"result 长度不一致（事件 {text_len}，调用记录 {rc}）"
+        checks += 1
+    if init is not None:
+        icwd = init.get("cwd")
+        ccwd = call.get("cwd")
+        if isinstance(icwd, str) and icwd and isinstance(ccwd, str) and ccwd:
+            try:
+                same = os.path.realpath(icwd) == os.path.realpath(ccwd)
+            except OSError:
+                same = icwd == ccwd
+            if not same:
+                return False, "init cwd 与调用记录 cwd 不一致"
+            checks += 1
+    if require_evidence and checks == 0:
+        return False, "缺少可比对的元数据"
+    return True, None
+
+
+def align_show_results(ev_path, sid, calls, ctx, diagnostics):
+    results = []
+    segments = []
+    unsegmented = []
+    seen_call_ids = set()
+    current = None
+    if ev_path is not None and ev_path.is_file() and not ev_path.is_symlink():
+        for lineno, msg in iter_jsonl_records(ev_path, diagnostics):
+            cid = msg.get("_claude_worker_call_id")
+            if isinstance(cid, str) and cid:
+                seen_call_ids.add(cid)
+            if msg.get("type") == "system" and msg.get("subtype") == "init":
+                current = {"init": msg, "line": lineno, "results": []}
+                segments.append(current)
+            elif msg.get("type") == "result":
+                r = msg.get("result")
+                text = r if isinstance(r, str) else dumps_json(r, ensure_ascii=False)
+                ierr = msg.get("is_error")
+                entry = {
+                    "index": len(results),
+                    "text": text,
+                    "is_error": ierr if isinstance(ierr, bool) else None,
+                    "call_id": cid if isinstance(cid, str) and cid else None,
+                    "line": lineno,
+                }
+                results.append(entry)
+                if current is not None:
+                    current["results"].append(entry)
+                else:
+                    unsegmented.append(entry)
+
+    call_map = {}
+    dup_cid_indices = {}
+    for i, rec in enumerate(calls):
+        cid = rec.get("call_id")
+        if isinstance(cid, str) and cid:
+            if cid in call_map:
+                dup_cid_indices.setdefault(cid, [call_map[cid]]).append(i)
+            else:
+                call_map[cid] = i
+    assignments = [None] * len(calls)
+    forced_uncertain = {}
+    unassigned = []  # (entry, reason)
+
+    def add_unassigned(entry, reason):
+        unassigned.append((entry, reason))
+
+    marked_groups = {}
+    for e in results:
+        if e["call_id"]:
+            marked_groups.setdefault(e["call_id"], []).append(e)
+    for cid, entries in marked_groups.items():
+        if cid in dup_cid_indices:
+            for idx in dup_cid_indices[cid]:
+                forced_uncertain[idx] = f"调用索引中存在重复 call_id={cid}，无法确认归属"
+            for e in entries:
+                add_unassigned(e, f"调用索引中存在重复 call_id={cid}，无法确认归属")
+            continue
+        idx = call_map.get(cid)
+        if idx is None:
+            for e in entries:
+                add_unassigned(e, f"calls 索引中未找到 call_id={cid} 的调用记录")
+            continue
+        if len(entries) == 1:
+            assignments[idx] = entries[0]
+        else:
+            forced_uncertain[idx] = f"call_id={cid} 对应多个 result 事件，无法确认归属"
+            for e in entries:
+                add_unassigned(e, f"call_id={cid} 对应多个 result 事件，无法确认归属")
+
+    legacy_entries = [e for e in results if not e["call_id"]]
+    if legacy_entries:
+        unseg_legacy = [e for e in unsegmented if not e["call_id"]]
+        can_segment = bool(segments) and len(segments) == len(calls) and not unseg_legacy
+        if can_segment:
+            for i, seg in enumerate(segments):
+                unmarked = [e for e in seg["results"] if not e["call_id"]]
+                if not unmarked:
+                    continue
+                if len(seg["results"]) > 1 or len(unmarked) > 1:
+                    for e in unmarked:
+                        add_unassigned(e, "同一 init 事件段内存在多个 result 事件，无法确认归属")
+                    continue
+                e = unmarked[0]
+                if assignments[i] is not None:
+                    add_unassigned(e, "该调用已由 call_id 匹配到其他 result，存在冲突")
+                    continue
+                ok, msg = _validate_legacy_pair(calls[i], e, seg["init"], require_evidence=False)
+                if ok:
+                    assignments[i] = e
+                else:
+                    add_unassigned(e, f"历史结果校验失败：{msg}")
+        elif (len(calls) == 1 and len(results) == 1 and len(legacy_entries) == 1
+              and not segments):
+            e = legacy_entries[0]
+            ok, msg = _validate_legacy_pair(calls[0], e, init=None, require_evidence=True)
+            if ok:
+                assignments[0] = e
+            else:
+                add_unassigned(e, f"历史结果关联不确定：{msg}")
+        else:
+            if len(calls) == 0:
+                reason = "无法确认结果所属调用：calls 索引中没有对应调用记录"
+            elif segments and len(segments) != len(calls):
+                reason = (f"无法可靠关联历史结果：事件 init 段数 {len(segments)} "
+                          f"与调用记录数 {len(calls)} 不一致")
+            elif unseg_legacy:
+                reason = "无法可靠关联历史结果：结果事件出现在任何 init 事件之前"
+            else:
+                reason = "无法可靠关联历史结果：事件缺少 call_id 且没有可用的调用边界"
+            for e in legacy_entries:
+                add_unassigned(e, reason)
+
+    unassigned.sort(key=lambda pair: pair[0]["index"])
+    unassigned_out = []
+    for e, reason in unassigned:
+        unassigned_out.append({
+            "index": e["index"],
+            "call_id": e["call_id"],
+            "result": e["text"],
+            "is_error": e["is_error"],
+            "reason": reason,
+        })
+
+    call_results = []
+    for i, rec in enumerate(calls):
+        entry = assignments[i]
+        if entry is not None:
+            call_results.append({
+                "call_id": rec.get("call_id"),
+                "status": "matched",
+                "result": entry["text"],
+                "is_error": entry["is_error"],
+                "message": None,
+                "result_index": entry["index"],
+            })
+            continue
+        msg = forced_uncertain.get(i)
+        if msg:
+            status = "uncertain"
+        else:
+            cid = rec.get("call_id")
+            matching_unassigned = any(
+                e["call_id"] and cid and e["call_id"] == cid for e, _ in unassigned)
+            legacy_unassigned = any(not e["call_id"] for e, _ in unassigned)
+            if matching_unassigned:
+                status = "uncertain"
+                msg = "关联不确定：该调用存在多个或无法确认归属的 result 事件"
+            elif isinstance(cid, str) and cid and cid in seen_call_ids:
+                status = "missing"
+                msg = "结果缺失：该调用的事件流中没有 result 事件"
+            elif legacy_unassigned:
+                status = "uncertain"
+                if isinstance(cid, str) and cid:
+                    msg = "关联不确定：事件中未找到该调用的 call_id，且存在无法归属的历史结果"
+                else:
+                    msg = "关联不确定：调用记录缺少 call_id，且存在无法归属的历史结果"
+            else:
+                status = "missing"
+                msg = "结果缺失：未找到与该调用关联的 result 事件"
+        call_results.append({
+            "call_id": rec.get("call_id"),
+            "status": status,
+            "result": None,
+            "is_error": None,
+            "message": msg,
+            "result_index": None,
+        })
+    return {
+        "results": [e["text"] for e in results],
+        "call_results": call_results,
+        "unassigned_results": unassigned_out,
+    }
+
+
+def all_known_sessions(diagnostics=None):
     sids = set()
     ev = STATE_DIR / "events"
     if ev.is_dir():
@@ -2280,7 +2573,7 @@ def all_known_sessions():
         for p in sd.glob("*.json"):
             if p.is_file() and not p.is_symlink():
                 sids.add(p.stem)
-    for r in read_call_records():
+    for r in read_call_records(diagnostics):
         for k in ("session_id", "resume_of"):
             v = r.get(k)
             if isinstance(v, str) and v and SID_ARG_RE.fullmatch(v) and ".." not in v:
@@ -2288,9 +2581,9 @@ def all_known_sessions():
     return sids
 
 
-def find_session(session_arg, allow_prefix=True):
+def find_session(session_arg, allow_prefix=True, diagnostics=None):
     sid = validate_session_arg(session_arg)
-    known = all_known_sessions()
+    known = all_known_sessions(diagnostics)
     if sid in known:
         return sid
     if allow_prefix and len(sid) >= 4:
@@ -2304,14 +2597,16 @@ def find_session(session_arg, allow_prefix=True):
 
 
 def cmd_show(args, cfg):
-    sid = find_session(args.session_id, allow_prefix=True)
+    diagnostics = []
+    sid = find_session(args.session_id, allow_prefix=True, diagnostics=diagnostics)
     meta = load_session_meta(sid)
-    calls = [r for r in read_call_records()
+    calls = [r for r in read_call_records(diagnostics)
              if r.get("session_id") == sid or r.get("resume_of") == sid]
     ev_path = STATE_DIR / "events" / f"{sid}.jsonl"
     tr_dir = STATE_DIR / "transcripts"
     trs = sorted(str(p) for p in tr_dir.glob(f"*-{sid}.html")) if tr_dir.is_dir() else []
     if args.paths and not args.json:
+        emit_audit_diagnostics(diagnostics)
         print(f"events: {ev_path if ev_path.is_file() else '(none)'}")
         print(f"session_meta: {session_meta_path(sid) if session_meta_path(sid).is_file() else '(none)'}")
         if trs:
@@ -2320,16 +2615,8 @@ def cmd_show(args, cfg):
         else:
             print("transcript: (none)")
         return 0
-    results = []
-    if ev_path.is_file() and not ev_path.is_symlink():
-        for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(msg, dict) and msg.get("type") == "result":
-                r = msg.get("result")
-                results.append(r if isinstance(r, str) else dumps_json(r, ensure_ascii=False))
+    aligned = align_show_results(ev_path, sid, calls, None, diagnostics)
+    diags = _dedupe_diagnostics(diagnostics)
     if args.json:
         out = {
             "session_id": sid,
@@ -2337,10 +2624,16 @@ def cmd_show(args, cfg):
             "calls": calls,
             "transcripts": trs,
             "events": str(ev_path) if ev_path.is_file() else None,
-            "results": results,
+            "results": aligned["results"],
+            "call_results": aligned["call_results"],
+            "unassigned_results": aligned["unassigned_results"],
         }
+        if diags:
+            out["diagnostics"] = diags
+        emit_audit_diagnostics(diags)
         print(dumps_json(out, ensure_ascii=False))
         return 0
+    emit_audit_diagnostics(diags)
     print(f"== 会话 {sid} ==")
     if meta:
         print(f"原始工作目录: {meta.get('original_cwd')}  创建: {meta.get('created')}  更新: {meta.get('updated')}")
@@ -2356,16 +2649,25 @@ def cmd_show(args, cfg):
               f"duration={rec.get('duration_s', '?')}s "
               f"resume_of={rec.get('resume_of') or '-'}")
         print(f"   task: {rec.get('task', '')}")
-        if i < len(results):
-            print("   result: " + truncate_text(results[i], 8000))
-    if not calls and results:
-        for r in results:
-            print("[result] " + truncate_text(r, 8000))
+        cr = aligned["call_results"][i]
+        if cr["status"] == "matched":
+            print("   result: " + truncate_text(cr["result"], 8000))
+        elif cr["status"] == "missing":
+            print("   result: （结果缺失：" + (cr.get("message") or "未找到关联 result 事件") + "）")
+        else:
+            print("   result: （关联不确定：" + (cr.get("message") or "无法确认该结果所属调用") + "）")
+    for ur in aligned["unassigned_results"]:
+        label = f"结果 {ur['index'] + 1}"
+        if ur.get("call_id"):
+            label += f" call_id={ur['call_id']}"
+        print(f"[无法确认归属的结果 {label}] {ur.get('reason', '')}")
+        print("   result: " + truncate_text(ur.get("result", ""), 8000))
     return 0
 
 
 def cmd_list(args, cfg):
-    recs = read_call_records()
+    diagnostics = []
+    recs = read_call_records(diagnostics)
     if args.caller:
         recs = [r for r in recs if r.get("caller") == args.caller]
     if args.status == "success":
@@ -2374,9 +2676,15 @@ def cmd_list(args, cfg):
         recs = [r for r in recs if not r.get("ok")]
     limit = max(1, int(args.limit))
     recs = recs[-limit:]
+    diags = _dedupe_diagnostics(diagnostics)
     if args.json:
-        print(dumps_json({"count": len(recs), "calls": recs}, ensure_ascii=False))
+        out = {"count": len(recs), "calls": recs}
+        if diags:
+            out["diagnostics"] = diags
+        emit_audit_diagnostics(diags)
+        print(dumps_json(out, ensure_ascii=False))
         return 0
+    emit_audit_diagnostics(diags)
     if not recs:
         print("(no calls yet)")
         return 0
@@ -2483,7 +2791,7 @@ def _probe(cfg, binary, timeout):
     elapsed = round(time.monotonic() - t0, 2)
     init = None
     result = None
-    for line in p.stdout.splitlines():
+    for line in p.stdout.split("\n"):
         line = line.strip()
         if not line:
             continue
