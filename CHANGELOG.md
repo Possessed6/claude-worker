@@ -63,10 +63,14 @@
   misattributed as process_exit; paused daemon refreshes derived state on authorization/rule
   changes and status/list compute live derived values; inbox request ids validated against
   `[A-Za-z0-9_-]{1,64}` with safe ack/reply paths (path traversal rejected); end-like partial
-  flush is scoped to matching source(s) so other sources keep their line boundaries; rule
-  definition fingerprint (version + metric/phase semantics) controls superseded marking so
-  identical-content restore and removed metrics never silently clear old violations, while
-  superseded historical anomalies are excluded from active/current severity/stop conditions;
+  flush is scoped to matching source(s) so other sources keep their line boundaries;
+  per-rule semantic fingerprints control superseded marking (including previously recovered
+  old violations), so identical-content restore, version/phase-only edits and removed
+  metrics never silently clear old violations; superseded anomalies leave active/current
+  severity/stop conditions only after the current rule still defines that rule and the
+  anomaly's source has a fresh observation for the current rules generation (multi-step rule
+  edit chains without re-observation cannot normalize, and a recovered old violation does
+  not pin severity forever after a real rule-definition fix);
   multi-source anomalies take per-source time/iteration/phase, top-level multi-source time
   fields are null, aggregate `by_unit` merges across sources with unit-level `by_source`;
   built-in Time NaN recovers on later finite Time (historical critical severity retained);

@@ -307,13 +307,20 @@ claude-worker monitor recover --all --json
 }
 ```
 
-（上例中 `severity` 只能取 `note|abnormal|critical`，省略时默认 `abnormal`；JSON 键只允许 `metrics`/`phases`/`description`，每个 metric 只允许 `name/pattern/value_group/unit/min/max/severity/description`。更完整可运行示例见 `tests/test_claude_worker.py` 的 `test_scientific_quality_presets_evidence_and_layer_detail`。）
+（上例中 `severity` 只能取 `note|abnormal|critical`，省略时默认 `abnormal`；JSON 顶层键只允许 `metrics`/`phases`/`description`/`version`（`version` 可选，字符串或有限数值），每个 metric 只允许 `name/pattern/value_group/unit/min/max/severity/description`。更完整可运行示例见 `tests/test_claude_worker.py` 的 `test_scientific_quality_presets_evidence_and_layer_detail`。）
 
 关于记录与判断边界：
 
 - 异常分级：`normal`（正常，仅表示已观测日志中未检出异常，不代表物理正确）< `note`（注意：warning/bounding/log rotation 等）< `abnormal`（异常：负值/规则阈值违背/时间回退/日志截断/进程异常退出等）< `critical`（紧急：NaN/Inf/FATAL/FPE 等）；`unknown`（数据缺失/日志不可读/关键规则指标未观测/无法确认）。历史异常即使随后恢复也保留在异常列表并以 `recovered:true` 标注，整体 severity 不会静默回到 normal；`facts`/`inferences`/`unknowns`/`limitations`/`facts_vs_inferences` 明确区分事实、推断、未知与缺口。
 - 证据：每条异常记录 `id/kind/severity/message/source/generation/line/offset/stream_line/snippet`、首次/最新时间与行号、`physical_time/iteration/phase`、数值 `value/unit`、`extreme_value/min_value/max_value`、`count`、`duration_s`、恢复信息；`evidence_index` 指向实际日志路径:物理行/字节偏移；完整异常与全部 gaps 在 `--full` 报告和 `reports/`、`events.jsonl` 中可追溯。
 - 覆盖与缺口：`coverage.sources` 每个源的 inode/generation/offset/line/read_ranges/mtime/exists；`coverage.gaps` 记录日志缺失/重现、轮转、截断、部分行丢弃、时间回退、暂停/恢复、监测中断/恢复；`coverage.run_segments`/`phase_history` 保留阶段/代际切换，避免阶段混淆；未识别行数 `unparsed_lines_total` 明示覆盖缺口（可能含未观测指标）。
+- **v1.4 可靠性与统一判定**：
+  - 最终判定前有界排空（轮数/字节/时间上限）；排空不完整记录 `drain_incomplete`、覆盖不完整且终态 failed；无换行尾行冲刷解析；仅匹配 end pattern 的来源自身 partial 会被冲刷，其他来源未完成行继续缓冲；PID 退出判定在读取可用积压与 end-like 尾行之后，未读积压含正常 End 时不写假 `process_exit`；End 按来源与当前代际核对，End 后非空内容清除旧 End（`content_after_end`），End 后 FATAL 判 `fatal_after_end` failed。
+  - 原地截断/重写通过 `continuity_window_bytes`（默认 128 字节）连续性窗口检测并建立新代际，旧代际指标归档；保持窗口字节不变的重写无法区分，报告披露限制。
+  - 规则记录 `version`/sha256/status/需求与代际：缺失/损坏/拒读/变化/恢复显式记录；首次加载不写虚假 `rules_changed`；失效期间不得报正常（无其他未恢复异常时 unknown，已有严重异常保持并列入 unknowns），不沿用旧值。规则语义指纹按每条规则自身定义计算；仅同名规则自身定义确实变化时其旧违规（含已 recovered）标 `rule_superseded`，历史保留；只有当前规则仍含该规则且异常来源在当前代际已有新鲜观测后才退出 active/severity/stop 条件；版本/phase-only 变化、同内容恢复、规则失效期间或删除指标均不清除旧违规（规则编辑链不能在未观测时回到 normal）。
+  - 同行多 rank/unit 匹配逐项检查并保留位置/来源/极值/计数/恢复状态；单匹配无 unit 归入 `by_unit.default`，多匹配无 unit 按列区分；多日志按 source+generation 隔离时间/指标/异常/恢复/结束状态，异常时间/迭代/相来自本来源；多来源顶层时间/迭代/相为 null；聚合 `by_unit` 跨来源合并并保留 unit 内 `by_source`，聚合 ratios/trend/recent/non_monotonic 等派生字段重算且 `source="multi"`。
+  - 内建 `Time` NaN 后有限值按来源/代际标 recovered，历史 critical 严重度仍保留；`--stop-on-status normal` 仅在 severity=normal 时停止，unknown 不满足 note/abnormal/critical；暂停期间授权撤销/规则失效会刷新派生状态，status/list/report 口径一致；inbox 请求 id 严格校验 `[A-Za-z0-9_-]{1,64}`，非法/路径穿越被拒绝且不写 reply。
+  - 报告分开呈现监测器运行状态、数据覆盖、仿真状态与科学判断；`unknown`/`incomplete` 不标正常，已发现严重异常不被后续缺口、正常值或恢复状态掩盖。详细语义见 `references/cfd-monitoring.md`。
 - 行为约束：监测器不自动修改求解器/参数/日志、不自动停止或重启仿真、不自动执行备份文件替换；异常会及时保留证据并通知（通过 outbox/长轮询），是否处理由主 Agent/用户决定。发现异常时不会因为后续残差下降而抹去历史异常。
 
 ## 10. 查看 HTML 调用记录
