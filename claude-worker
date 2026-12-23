@@ -5654,15 +5654,29 @@ def _monitor_rebuild_metrics_view(state):
                         ua.setdefault("by_source", {})[src] = copy.deepcopy(ust)
         def finalize_agg(c):
             if c.get("first") not in (None, 0) and c.get("last") is not None:
-                c["last_to_first_ratio"] = c["last"] / c["first"]
+                c["last_to_first_ratio"] = round(c["last"] / c["first"], 6)
             if c.get("last") not in (None, 0) and c.get("max") is not None:
-                c["max_to_last_ratio"] = c["max"] / c["last"]
+                c["max_to_last_ratio"] = round(c["max"] / c["last"], 6)
             c["source"] = "multi"
             recs = []
             for sv in (c.get("by_source") or {}).values():
                 recs.extend(sv.get("recent") or [])
             recs.sort(key=lambda r: str(r.get("at") or ""))
             c["recent"] = recs[-8:]
+            f, l = c.get("first"), c.get("last")
+            if int(c.get("finite_count", 0)) >= 2 and f is not None and l is not None:
+                c["trend"] = "increasing" if l > f else ("decreasing" if l < f else "stable")
+            vals = [r.get("value") for r in c["recent"] if r.get("value") is not None]
+            if len(vals) >= 3:
+                diffs = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+                signs = [(1 if d > 0 else (-1 if d < 0 else 0)) for d in diffs]
+                nonzero = [sg for sg in signs if sg != 0]
+                c["non_monotonic"] = any(nonzero[i] != nonzero[i - 1]
+                                         for i in range(1, len(nonzero)))
+            else:
+                c["non_monotonic"] = False
+            c["unchanged_samples"] = sum(
+                1 for i in range(1, len(vals)) if vals[i] == vals[i - 1])
         for a in agg.values():
             finalize_agg(a)
             for ua in (a.get("by_unit") or {}).values():
@@ -8690,10 +8704,22 @@ def _monitor_process_requests(cfg, root, state, rules_holder, end_holder, now):
             raise WorkerError("INVALID_MONITOR_STATE",
                               f"monitor {_sub} directory is missing or symlink")
     try:
+        for entry in list(inbox.iterdir()):
+            if entry.is_symlink() and not entry.name.endswith(".ignored"):
+                try:
+                    os.replace(str(entry), str(entry) + ".symlink.ignored")
+                    _monitor_append_jsonl(_monitor_events_path(root), {
+                        "ts": _monitor_iso(), "monitor_id": state.get("id"),
+                        "event": "request_rejected",
+                        "error_code": "INVALID_ARGS",
+                        "message": f"symlink inbox request ignored: {entry.name}"})
+                except OSError:
+                    pass
         names = sorted(p.name for p in inbox.iterdir()
                        if p.is_file() and not p.is_symlink()
                        and not p.name.startswith(".")
-                       and not p.name.endswith(".done"))
+                       and not p.name.endswith(".done")
+                       and not p.name.endswith(".ignored"))
     except OSError:
         names = []
     for name in names:

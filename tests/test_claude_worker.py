@@ -105,6 +105,15 @@ class Base(unittest.TestCase):
             text = "\n".join(f"{k} = {v}" for k, v in vals.items()) + "\n"
         self.cfg_path.write_text(text, encoding="utf-8")
 
+    def atomic_write(self, path, text=None, data=None):
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        if data is not None:
+            tmp.write_bytes(data)
+        else:
+            tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
     def run_cw(self, args, cwd=None, env_extra=None, timeout=30):
         env = dict(self.env)
         if env_extra:
@@ -4399,8 +4408,8 @@ class TestMonitor(Base):
         self.assertTrue(any(a["kind"] == "fatal_error" and a["severity"] == "critical"
                             for a in rep["anomalies"]))
         # Revoke authorization while running: reads stop, prior critical evidence stays
-        self.cfg_path.write_text(f'allowed_roots = ["{self.outside}"]\n' + base_cfg,
-                                 encoding="utf-8")
+        self.atomic_write(self.cfg_path,
+                          f'allowed_roots = ["{self.outside}"]\n' + base_cfg)
         self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is False,
                       timeout=6)
         lines_frozen = self.state_of(mid)["lines_read_total"]
@@ -4539,6 +4548,32 @@ class TestMonitor(Base):
         self.assertIn("fatal_error", [a["kind"] for a in st3["anomalies"]])
         self.assertEqual(st3["severity"], "critical")
         self.assertFalse(st3["files"][str(log3.resolve())]["partial_b64"])
+
+        # deterministic mid-run PID exit with unread FATAL backlog
+        log3b = self.case / "pid_midrun_backlog.log"
+        log3b.write_text("Time = 1.0\n"
+                         "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                         encoding="utf-8")
+        p_live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        mid3b = "m-p01-pid-midrun"
+        self.start_mon(mid3b, log3b, "--pid", str(p_live.pid),
+                       "--max-read-bytes", "16", interval="0.06",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid3b)["lines_read_total"] == 2, timeout=6)
+        self.append_bytes(log3b, "Time = 2.0\n" +
+                          "Solving for q, Initial residual = 0.3, Final residual = 1e-4, No Iterations = 1\n" +
+                          "FOAM FATAL ERROR: midrun backlog after pid exit\n")
+        p_live.terminate()
+        p_live.wait()
+        self.wait_for(lambda: self.state_of(mid3b)["status"] in ("failed", "finished"),
+                      timeout=8)
+        st3b = self.state_of(mid3b)
+        self.assertEqual(st3b["status"], "failed")
+        self.assertEqual(st3b["final_reason"], "abnormal_exit")
+        self.assertEqual(st3b["lines_read_total"], 5)
+        self.assertIn("fatal_error", [a["kind"] for a in st3b["anomalies"]])
+        self.assertIn("process_exit", [a["kind"] for a in st3b["anomalies"]])
+        self.assertEqual(st3b["severity"], "critical")
 
         # old End followed by restart content: old End must not end the monitor
         log4 = self.case / "end_restart.log"
@@ -5011,12 +5046,11 @@ class TestMonitor(Base):
         self.assertEqual(m_energy["last"], 0.001)
         self.assertEqual(m_energy["last_rule_generation"], st3["rules_generation"])
         # live rule version/threshold change: explicit change, stale values, fresh observation
-        rules.write_text(json.dumps({
+        self.atomic_write(rules, json.dumps({
             "version": "r2",
             "metrics": [{
                 "name": "energy_imbalance", "pattern": r"energy\s*=\s*(?P<value>\S+)",
-                "unit": "1", "min": -1.0, "max": 1.0, "severity": "abnormal"}]}),
-            encoding="utf-8")
+                "unit": "1", "min": -1.0, "max": 1.0, "severity": "abnormal"}]}))
         self.wait_for(lambda: self.state_of(mid)["rules"].get("version") == "r2"
                       and any(g["kind"] == "rules_changed" for g in self.state_of(mid)["gaps"]),
                       timeout=6)
@@ -5031,7 +5065,7 @@ class TestMonitor(Base):
         self.assertEqual(st5["rules"]["version_id"], "r2")
         self.assertEqual(st5["metrics_by_source"][src]["metrics"]["energy_imbalance"]["last"], 0.8)
         # corrupted rules JSON -> explicit invalid state, unknown (not normal)
-        rules.write_text('{"version": "r3", "metrics": [', encoding="utf-8")
+        self.atomic_write(rules, '{"version": "r3", "metrics": [')
         self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "invalid",
                       timeout=6)
         st6 = self.state_of(mid)
@@ -5054,7 +5088,7 @@ class TestMonitor(Base):
         self.assertTrue(any(g["kind"] == "rules_denied" for g in st7["gaps"]))
         # restore regular rules file: needs fresh observation before normal
         rules.unlink()
-        rules.write_text(valid_r3, encoding="utf-8")
+        self.atomic_write(rules, valid_r3)
         self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "ok"
                       and self.state_of(mid)["rules"].get("version") == "r3",
                       timeout=6)
@@ -5233,9 +5267,8 @@ class TestMonitor(Base):
         mid = "m-stop-normal-fatal"
         self.start_mon(mid, fatal, "--stop-on-status", "normal", interval="0.06",
                        report_interval="20")
-        self.wait_for(lambda: self.state_of(mid)["checks"] >= 1
-                      and self.state_of(mid)["severity"] == "critical")
-        time.sleep(0.25)
+        self.wait_for(lambda: self.state_of(mid)["checks"] >= 2
+                      and self.state_of(mid)["severity"] == "critical", timeout=6)
         st = self.state_of(mid)
         self.assertEqual(st["status"], "running")
         self.assertIsNone(st["final_reason"])
@@ -5259,14 +5292,21 @@ class TestMonitor(Base):
         mid3 = "m-stop-note-unknown"
         self.start_mon(mid3, unknown, "--stop-on-status", "note", interval="0.06",
                        report_interval="20")
-        self.wait_for(lambda: self.state_of(mid3)["checks"] >= 1
-                      and self.state_of(mid3)["severity"] == "unknown")
-        time.sleep(0.25)
+        self.wait_for(lambda: self.state_of(mid3)["checks"] >= 3
+                      and self.state_of(mid3)["severity"] == "unknown", timeout=6)
         st3 = self.state_of(mid3)
         self.assertEqual(st3["status"], "running")
         self.assertIsNone(st3["final_reason"])
         self.assertEqual(st3["severity"], "unknown")
         self.mon("stop", mid3, "--wait", "5", "--json")
+        # unknown is itself a valid positive stop target
+        mid4 = "m-stop-unknown-ok"
+        self.start_mon(mid4, unknown, "--stop-on-status", "unknown",
+                       interval="0.06", report_interval="20")
+        self.wait_for(lambda: self.state_of(mid4)["status"] == "stopped", timeout=6)
+        st4 = self.state_of(mid4)
+        self.assertEqual(st4["final_reason"], "stop_on_status:unknown")
+        self.assertEqual(st4["severity"], "unknown")
 
     def test_paused_authorization_and_rules_revocation_refresh_derived_status(self):
         rules = self.case / "paused_rules.json"
@@ -5280,8 +5320,8 @@ class TestMonitor(Base):
                        "energy = 0.001\n", encoding="utf-8")
         base_cfg = (f'binary = "{FAKE}"\nmax_concurrent = 4\nqueue_timeout_s = 5\n'
                     'total_timeout_s = 10\nstall_timeout_s = 5\n')
-        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
-                                 encoding="utf-8")
+        self.atomic_write(self.cfg_path,
+                          f'allowed_roots = ["{self.root}"]\n' + base_cfg)
         mid = "m-paused-derived"
         r, d = self.mon("start", "--id", mid, "--cwd", str(self.case),
                         "--log", str(log), "--rules", str(rules),
@@ -5310,13 +5350,13 @@ class TestMonitor(Base):
         self.assertEqual(item["severity"], "unknown")
         self.assertEqual(item["data_status"], "unauthorized")
         # restore auth, then make rules missing while paused -> unknown, not normal
-        self.cfg_path.write_text(f'allowed_roots = ["{self.root}"]\n' + base_cfg,
-                                 encoding="utf-8")
+        self.atomic_write(self.cfg_path,
+                          f'allowed_roots = ["{self.root}"]\n' + base_cfg)
         self.wait_for(lambda: self.state_of(mid)["authorization"].get("ok") is True
                       and self.state_of(mid)["rules"].get("status") == "ok", timeout=6)
         # fresh observation is still required after the authorization-denied
-        # rule generation, so severity must not jump back to normal while paused
-        self.assertNotEqual(self.state_of(mid)["severity"], "normal")
+        # rule generation, so severity is exactly unknown while paused
+        self.assertEqual(self.state_of(mid)["severity"], "unknown")
         moved = self.case / "paused_rules.moved.json"
         rules.rename(moved)
         self.wait_for(lambda: self.state_of(mid)["rules"].get("status") == "missing"
@@ -5345,7 +5385,8 @@ class TestMonitor(Base):
         state_path = root / "state.json"
         before_spec = spec_path.read_bytes()
         rel_out = os.path.relpath(str(self.outside / "evil"), str(root / "acks"))
-        bad_ids = [rel_out, "../spec", "../state", ".", "", "a/b", "..\\x"]
+        bad_ids = [rel_out, "../spec", "../state", ".", "", "a/b", "..\\x",
+                   "x" * 65, "数字", None, True, 123]
         inbox = root / "inbox"
         for i, bad in enumerate(bad_ids):
             req = {"id": bad, "type": "ask", "question": "hello"}
@@ -5359,10 +5400,20 @@ class TestMonitor(Base):
         self.assertEqual(stj["id"], mid)
         self.assertFalse((self.outside / "evil.json").exists())
         self.assertEqual(self.state_of(mid)["status"], "running")
-        # malicious ids are not processed/echoed into replies
-        for bad in bad_ids:
-            if bad and "/" not in bad and "\\" not in bad and bad not in (".", ".."):
-                self.assertFalse((root / "replies" / f"{bad}.json").exists())
+        # malicious requests produce no replies, only safe invalid-* acks
+        self.assertEqual(list((root / "replies").glob("*")), [])
+        invalid_acks = list((root / "acks").glob("invalid-*.json"))
+        self.assertEqual(len(invalid_acks), len(bad_ids))
+        for ap in invalid_acks:
+            ack = json.loads(ap.read_text(encoding="utf-8"))
+            self.assertFalse(ack["ok"])
+            self.assertEqual(ack["error_code"], "INVALID_ARGS")
+            self.assertNotIn("request_id", ack)
+        # boundary-safe 64 char id via direct request is accepted
+        safe64 = "a" * 64
+        (inbox / "valid64.json").write_text(json.dumps({
+            "id": safe64, "type": "ask", "question": "status?"}), encoding="utf-8")
+        self.wait_for(lambda: (root / "replies" / f"{safe64}.json").is_file(), timeout=6)
         # normal CLI ask still works after rejecting malicious requests
         r, rep = self.mon("ask", mid, "status?", "--wait", "3", "--json")
         self.assertEqual(r.returncode, 0, rep)
@@ -5509,6 +5560,111 @@ class TestMonitor(Base):
         self.assertEqual(sj3["anomalies_active"], 1)
         self.mon("stop", mid3, "--wait", "5", "--json")
 
+        # recovered old violation + definition change + fresh compliant obs -> normal
+        rules4 = self.case / "f5_recovered.json"
+        make_rules(rules4, "r1", 0.01)
+        log4 = self.case / "f5_recovered.log"
+        log4.write_text("Time = 1.0\n"
+                        "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+                        "energy = 0.8\n", encoding="utf-8")
+        mid4 = "m-f5-recovered-change"
+        self.start_mon(mid4, log4, "--rules", str(rules4), "--stop-on-status", "normal",
+                       interval="0.06", report_interval="20")
+        self.wait_for(lambda: any(a["kind"] == "rule_violation"
+                                  for a in self.state_of(mid4)["anomalies"]))
+        self.append_bytes(log4, "energy = 0.001\n")
+        self.wait_for(lambda: any(a["kind"] == "rule_violation" and a.get("recovered")
+                                  for a in self.state_of(mid4)["anomalies"]))
+        # historical recovered abnormal keeps severity abnormal, no stop
+        self.assertEqual(self.state_of(mid4)["status"], "running")
+        self.assertEqual(self.state_of(mid4)["severity"], "abnormal")
+        self.atomic_write(rules4, json.dumps({"version": "r2", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -1.0, "max": 1.0, "severity": "abnormal"}]}))
+        self.wait_for(lambda: any(a["kind"] == "rule_violation"
+                                  and a.get("rule_superseded")
+                                  for a in self.state_of(mid4)["anomalies"]), timeout=6)
+        self.append_bytes(log4, "energy = 0.8\n")
+        self.wait_for(lambda: self.state_of(mid4)["status"] == "stopped", timeout=6)
+        st4 = self.state_of(mid4)
+        self.assertEqual(st4["final_reason"], "stop_on_status:normal")
+        self.assertEqual(st4["severity"], "normal")
+        old4 = [a for a in st4["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertTrue(old4["recovered"])
+        self.assertTrue(old4["rule_superseded"])
+        r, sj4 = self.mon("status", mid4, "--json")
+        self.assertEqual(sj4["anomalies_active"], 0)
+        self.assertEqual(sj4["anomalies_superseded"], 1)
+
+        # two-step threshold change then removal/empty metrics cannot normalize
+        rules5 = self.case / "f5_chain.json"
+        make_rules(rules5, "r1", 0.01)
+        log5 = self.case / "f5_chain.log"
+        log5.write_text("Time = 1.0\n"
+                        "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+                        "energy = 0.8\n", encoding="utf-8")
+        mid5 = "m-f5-chain"
+        self.start_mon(mid5, log5, "--rules", str(rules5), interval="0.06",
+                       report_interval="20")
+        self.wait_for(lambda: self.state_of(mid5)["severity"] == "abnormal")
+        self.atomic_write(rules5, json.dumps({"version": "r2", "metrics": [{
+            "name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+            "unit": "1", "min": -1.0, "max": 1.0, "severity": "abnormal"}]}))
+        self.wait_for(lambda: self.state_of(mid5)["rules"].get("version") == "r2"
+                      and any(a.get("rule_superseded")
+                              for a in self.state_of(mid5)["anomalies"]), timeout=6)
+        # no fresh observation yet: old severe anomaly still effective/not normal
+        self.assertNotEqual(self.state_of(mid5)["severity"], "normal")
+        self.atomic_write(rules5, json.dumps({"version": "r3", "metrics": []}))
+        self.wait_for(lambda: self.state_of(mid5)["rules"].get("version") == "r3",
+                      timeout=6)
+        st5 = self.state_of(mid5)
+        self.assertEqual(st5["severity"], "abnormal")
+        r, sj5 = self.mon("status", mid5, "--json")
+        self.assertEqual(sj5["anomalies_active"], 1)
+        self.assertEqual(sj5["anomalies_superseded"], 0)
+        r, rep5 = self.mon("report", mid5, "--full", "--json")
+        self.assertEqual(rep5["severity"], "abnormal")
+        self.assertEqual(rep5["summary"]["anomalies_active"], 1)
+        self.mon("stop", mid5, "--wait", "5", "--json")
+
+        # multi-rule partial change: unchanged rule old violation not superseded
+        rules6 = self.case / "f5_multi.json"
+        rules6.write_text(json.dumps({"version": "m1", "metrics": [
+            {"name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+             "unit": "1", "min": -1.0, "max": 0.01, "severity": "abnormal"},
+            {"name": "mass", "pattern": r"mass\s*=\s*(?P<value>\S+)",
+             "unit": "1", "min": -1.0, "max": 0.01, "severity": "abnormal"}]}),
+            encoding="utf-8")
+        log6 = self.case / "f5_multi.log"
+        log6.write_text("Time = 1.0\n"
+                        "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n"
+                        "energy = 0.8\nmass = 0.001\n", encoding="utf-8")
+        mid6 = "m-f5-multi"
+        self.start_mon(mid6, log6, "--rules", str(rules6), interval="0.06",
+                       report_interval="20")
+        self.wait_for(lambda: any(a.get("metric") == "energy"
+                                  and a["kind"] == "rule_violation"
+                                  for a in self.state_of(mid6)["anomalies"]))
+        # change only mass definition (energy definition unchanged)
+        self.atomic_write(rules6, json.dumps({"version": "m2", "metrics": [
+            {"name": "energy", "pattern": r"energy\s*=\s*(?P<value>\S+)",
+             "unit": "1", "min": -1.0, "max": 0.01, "severity": "abnormal"},
+            {"name": "mass", "pattern": r"mass\s*=\s*(?P<value>\S+)",
+             "unit": "1", "min": -1.0, "max": 2.0, "severity": "abnormal"}]}))
+        self.wait_for(lambda: self.state_of(mid6)["rules"].get("version") == "m2",
+                      timeout=6)
+        self.append_bytes(log6, "energy = 0.001\nmass = 0.001\n")
+        self.wait_for(lambda: not self.state_of(mid6)["rules_observation"]["missing_observations"],
+                      timeout=6)
+        st6 = self.state_of(mid6)
+        old6 = [a for a in st6["anomalies"] if a["kind"] == "rule_violation"][0]
+        self.assertFalse(old6.get("rule_superseded"))
+        self.assertEqual(st6["severity"], "abnormal")
+        r, sj6 = self.mon("status", mid6, "--json")
+        self.assertEqual(sj6["anomalies_active"], 1)
+        self.mon("stop", mid6, "--wait", "5", "--json")
+
     def test_multi_source_anomaly_context_aggregate_by_unit_and_top_time(self):
         src_b_content = "FOAM FATAL ERROR: boom in source b\n"
         src_a_content = ("Time = 5.0\nIteration = 42\nStarting time loop\n"
@@ -5589,6 +5745,12 @@ class TestMonitor(Base):
         self.assertEqual(bu["rank1"]["by_source"][src_b]["last"], 0.004)
         self.assertEqual(st2["metrics_by_source"][src_a]["metrics"]["energy"]["by_unit"]["rank0"]["last"], 0.001)
         self.assertEqual(st2["metrics_by_source"][src_b]["metrics"]["energy"]["by_unit"]["rank0"]["last"], 0.003)
+        # aggregated derived metadata is recomputed, not copied from first source
+        self.assertEqual(agg["source"], "multi")
+        self.assertAlmostEqual(agg["last_to_first_ratio"], 4.0, places=6)
+        self.assertEqual(bu["rank0"]["source"], "multi")
+        self.assertEqual(len(agg["recent"]), 4)
+        self.assertIn(0.004, [r.get("value") for r in agg["recent"]])
         r, rep = self.mon("report", mid2, "--full", "--json")
         self.assertEqual(rep["metrics"]["energy"]["by_unit"]["rank0"]["count"], 2)
         self.assertEqual(rep["metrics"]["energy"]["by_unit"]["rank1"]["max"], 0.004)
@@ -5634,6 +5796,33 @@ class TestMonitor(Base):
         r, sj = self.mon("status", mid2, "--json")
         self.assertEqual(sj["anomalies_active"], 0)
         self.mon("stop", mid2, "--wait", "5", "--json")
+
+        # multi-source Time NaN isolation: other source's finite Time cannot recover it
+        log3a = self.case / "time_nan_a.log"
+        log3b = self.case / "time_nan_b.log"
+        log3a.write_text("Time = 1.0\nTime = nan\n", encoding="utf-8")
+        log3b.write_text("Time = 3.0\n"
+                         "Solving for p, Initial residual = 0.2, Final residual = 1e-4, No Iterations = 1\n",
+                         encoding="utf-8")
+        mid3 = "m-time-nan-multi"
+        r, d = self.mon("start", "--id", mid3, "--cwd", str(self.case),
+                        "--log", str(log3a), "--log", str(log3b),
+                        "--interval-s", "0.06", "--report-interval-s", "20",
+                        "--control-poll-s", "0.03", "--duration-s", "20")
+        self.assertEqual(r.returncode, 0, d)
+        self._monitor_cleanup.append((self.state, mid3))
+        src_a, src_b = str(log3a.resolve()), str(log3b.resolve())
+        self.wait_for(lambda: any(a.get("kind") == "non_finite"
+                                  for a in self.state_of(mid3)["anomalies"])
+                      and self.state_of(mid3)["source_states"][src_b]["physical_time"] == 3.0)
+        st3 = self.state_of(mid3)
+        nf3 = [a for a in st3["anomalies"] if a.get("kind") == "non_finite"][0]
+        self.assertFalse(nf3.get("recovered"))
+        self.assertEqual(nf3["source"], src_a)
+        self.assertIsNone(st3["source_states"][src_a]["physical_time"])
+        self.assertEqual(st3["source_states"][src_b]["physical_time"], 3.0)
+        self.assertIsNone(st3["physical_time"])
+        self.mon("stop", mid3, "--wait", "5", "--json")
 
     def test_general_research_workflows_offline_contracts(self):
         # Orchestration-level workflow checks with fake CLI only; this does NOT
