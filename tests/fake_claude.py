@@ -140,6 +140,14 @@ def main():
               "usage": {"input_tokens": float("nan"), "output_tokens": float("inf")},
               "total_cost_usd": float("inf"), "num_turns": 1, "duration_ms": 5})
         return 0
+    if "MODE_SURROGATE" in prompt:
+        sys.stdout.write(
+            '{"type": "result", "subtype": "success", "is_error": false, '
+            '"result": "bad\\ud800ok", "session_id": "' + sid + '", '
+            '"usage": {"input_tokens": 1, "output_tokens": 1}, '
+            '"total_cost_usd": 0.001, "num_turns": 1, "duration_ms": 5}\n')
+        sys.stdout.flush()
+        return 0
     if "MODE_SLEEP:" in prompt:
         sec = float(prompt.split("MODE_SLEEP:", 1)[1].split()[0])
         end = time.time() + sec
