@@ -4553,21 +4553,18 @@ def _monitor_validate_allowed_path(path, cfg, what, must_exist=False, allow_miss
     return rp
 
 
-def _monitor_load_rules(path, cfg):
-    if not path:
-        return {"path": None, "metrics": [], "phases": []}
-    rp = _monitor_validate_allowed_path(path, cfg, "monitor rules", must_exist=True)
-    try:
-        raw = Path(rp).read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except Exception as e:
-        raise WorkerError("INVALID_CONFIG", f"invalid monitor rules JSON {rp}: {type(e).__name__}")
+def _monitor_parse_rules_data(data, rp):
     if not isinstance(data, dict):
         raise WorkerError("INVALID_CONFIG", f"monitor rules must be a JSON object: {rp}")
-    allowed_top = {"metrics", "phases", "description"}
+    allowed_top = {"metrics", "phases", "description", "version"}
     unknown = [k for k in data if k not in allowed_top]
     if unknown:
         raise WorkerError("INVALID_CONFIG", f"monitor rules unknown key(s): {', '.join(map(str, unknown))}")
+    version = data.get("version")
+    if version is not None:
+        if isinstance(version, bool) or not isinstance(version, (str, int, float)) or (
+                isinstance(version, float) and not math.isfinite(version)):
+            raise WorkerError("INVALID_CONFIG", "monitor rules version must be a finite number or string")
     metrics = []
     seen_names = set()
     for item in data.get("metrics") or []:
@@ -4590,7 +4587,7 @@ def _monitor_load_rules(path, cfg):
         except re.error as e:
             raise WorkerError("INVALID_CONFIG", f"monitor rule {name}: invalid regex: {e}")
         group = item.get("value_group", "value")
-        if isinstance(group, int):
+        if isinstance(group, int) and not isinstance(group, bool):
             if group < 0 or group > rx.groups:
                 raise WorkerError("INVALID_CONFIG", f"monitor rule {name}: value_group out of range")
         elif isinstance(group, str):
@@ -4634,8 +4631,322 @@ def _monitor_load_rules(path, cfg):
         except re.error as e:
             raise WorkerError("INVALID_CONFIG", f"monitor phase {name}: invalid regex: {e}")
         phases.append({"name": name, "pattern": pattern})
-    return {"path": rp, "metrics": metrics, "phases": phases}
+    return {"path": rp, "metrics": metrics, "phases": phases,
+            "version": version, "description": data.get("description")}
 
+
+def _monitor_load_rules(path, cfg):
+    if not path:
+        return {"path": None, "metrics": [], "phases": [], "version": None}
+    rp = _monitor_validate_allowed_path(path, cfg, "monitor rules", must_exist=True)
+    try:
+        raw = Path(rp).read_bytes()
+        text = raw.decode("utf-8")
+        data = json.loads(text)
+    except Exception as e:
+        raise WorkerError("INVALID_CONFIG", f"invalid monitor rules JSON {rp}: {type(e).__name__}")
+    parsed = _monitor_parse_rules_data(data, rp)
+    parsed["sha256"] = hashlib.sha256(raw).hexdigest()
+    return parsed
+
+
+def _monitor_validate_monitor_cwd(cwd, cfg, stored=False):
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
+        raise WorkerError("INVALID_CWD", "invalid monitor cwd")
+    if stored:
+        norm = os.path.normpath(os.path.expanduser(cwd))
+        if not os.path.isabs(norm):
+            raise WorkerError("INVALID_CWD", f"monitor cwd is not absolute: {cwd!r}")
+        try:
+            lst = os.lstat(norm)
+        except FileNotFoundError:
+            raise WorkerError("INVALID_CWD", f"monitor cwd no longer exists: {norm}")
+        except OSError as e:
+            raise WorkerError("INVALID_CWD", f"cannot stat monitor cwd {norm}: {e}")
+        if stat.S_ISLNK(lst.st_mode):
+            raise WorkerError("CWD_NOT_ALLOWED", f"monitor cwd is a symlink: {norm}")
+        if not stat.S_ISDIR(lst.st_mode):
+            raise WorkerError("INVALID_CWD", f"monitor cwd is not a directory: {norm}")
+        rp = os.path.realpath(norm)
+        if rp != norm:
+            raise WorkerError("CWD_NOT_ALLOWED",
+                              f"monitor cwd resolves through a symlink: {norm} -> {rp}")
+    else:
+        rp = validate_cwd(cwd, cfg)
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
+    if not any(rp == root or rp.startswith(root + os.sep) for root in roots):
+        raise WorkerError("CWD_NOT_ALLOWED", f"monitor cwd {rp} is outside allowed_roots {roots}")
+    denied = check_path_denied(rp, cfg)
+    if denied:
+        raise WorkerError("CWD_NOT_ALLOWED", f"monitor cwd {rp} is denied: {denied}")
+    return rp
+
+
+def _monitor_stored_path_problem(path, cfg, what, allow_missing=True):
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        return ("INVALID_ARGS", f"invalid {what} path: {path!r}")
+    norm = os.path.normpath(os.path.expanduser(path.strip()))
+    if not os.path.isabs(norm):
+        return ("INVALID_ARGS", f"{what} path is not absolute: {norm}")
+    rp = os.path.realpath(norm)
+    if rp != norm:
+        return ("CWD_NOT_ALLOWED",
+                f"{what} {norm} resolves through a symlink or to a different target {rp}")
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.get("allowed_roots", [])]
+    if not any(norm == root or norm.startswith(root + os.sep) for root in roots):
+        return ("CWD_NOT_ALLOWED", f"{what} {norm} is outside allowed_roots {roots}")
+    denied = check_path_denied(norm, cfg)
+    if denied:
+        return ("CWD_NOT_ALLOWED", f"{what} {norm} is denied: {denied}")
+    try:
+        lst = os.lstat(norm)
+    except FileNotFoundError:
+        if not allow_missing:
+            return ("INVALID_ARGS", f"{what} does not exist: {norm}")
+        return None
+    except OSError as e:
+        return ("INVALID_ARGS", f"cannot stat {what} {norm}: {e}")
+    if stat.S_ISLNK(lst.st_mode):
+        return ("CWD_NOT_ALLOWED", f"{what} is a symlink: {norm}")
+    if not stat.S_ISREG(lst.st_mode):
+        return ("INVALID_ARGS", f"{what} is not a regular file: {norm}")
+    return None
+
+
+def _monitor_spec_authorization(cfg, spec):
+    now_iso = _monitor_iso()
+    errors = []
+    cwd_res = {"path": spec.get("cwd"), "ok": True, "code": None, "error": None}
+    try:
+        _monitor_validate_monitor_cwd(spec.get("cwd"), cfg, stored=True)
+    except WorkerError as e:
+        cwd_res = {"path": spec.get("cwd"), "ok": False, "code": e.code, "error": e.message}
+        errors.append({"kind": "cwd", "path": spec.get("cwd"),
+                       "code": e.code, "error": e.message})
+    sources = {}
+    for p in spec.get("logs") or []:
+        prob = _monitor_stored_path_problem(p, cfg, "monitor log", allow_missing=True)
+        if prob:
+            sources[p] = {"ok": False, "code": prob[0], "error": prob[1]}
+            errors.append({"kind": "log", "path": p, "code": prob[0], "error": prob[1]})
+        else:
+            sources[p] = {"ok": True, "code": None, "error": None}
+    rules_res = {"path": spec.get("rules_path"), "ok": True, "code": None, "error": None}
+    if spec.get("rules_path"):
+        prob = _monitor_stored_path_problem(spec.get("rules_path"), cfg,
+                                            "monitor rules", allow_missing=True)
+        if prob:
+            rules_res = {"path": spec.get("rules_path"), "ok": False,
+                         "code": prob[0], "error": prob[1]}
+            errors.append({"kind": "rules", "path": spec.get("rules_path"),
+                           "code": prob[0], "error": prob[1]})
+    return {
+        "ok": not errors, "checked_at": now_iso, "config_error": None,
+        "cwd": cwd_res, "sources": sources, "rules": rules_res, "errors": errors,
+    }
+
+
+def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=None,
+                           cfg_error=None):
+    spec = state.get("spec") or {}
+    rp = spec.get("rules_path")
+    prev = dict(state.get("rules") or {})
+    prev_gen = int(state.get("rules_generation", 0))
+    now_iso = _monitor_iso(now)
+    last_known = prev.get("last_known")
+    if prev.get("status") == "ok" and prev.get("sha256"):
+        last_known = {
+            "sha256": prev.get("sha256"), "version": prev.get("version"),
+            "version_id": prev.get("version_id"),
+            "rule_names": list(prev.get("rule_names") or []),
+            "requirements": prev.get("requirements") or [],
+            "generation": prev.get("generation"),
+        }
+    if not rp:
+        info = {
+            "required": False, "path": None, "status": "unconfigured",
+            "error": None, "sha256": None, "version": None, "version_id": None,
+            "mtime": None, "size": None, "checked_at": now_iso,
+            "loaded_at": prev.get("loaded_at"), "generation": prev_gen,
+            "rule_names": [], "requirements": [], "last_known": last_known,
+        }
+        state["rules"] = info
+        state["rule_metric_names"] = []
+        state["rules_generation"] = prev_gen
+        return {"metrics": [], "phases": [], "_by_name": {},
+                "_generation": prev_gen, "_version": None}
+    status = "ok"
+    error = None
+    parsed = None
+    raw_bytes = None
+    sha = None
+    version = None
+    mtime = None
+    size = None
+    if cfg_error:
+        status = "denied"
+        error = f"config invalid: {cfg_error}"
+    else:
+        auth_err = None
+        if authorization is not None:
+            rr = authorization.get("rules") or {}
+            if not rr.get("ok", True):
+                auth_err = rr.get("error") or "rules path denied by authorization"
+        else:
+            prob = _monitor_stored_path_problem(rp, cfg, "monitor rules", allow_missing=True)
+            if prob:
+                auth_err = prob[1]
+        if auth_err:
+            status = "denied"
+            error = auth_err
+        else:
+            try:
+                lst = os.lstat(rp)
+                if stat.S_ISLNK(lst.st_mode):
+                    status = "denied"
+                    error = f"monitor rules path became a symlink: {rp}"
+                elif not stat.S_ISREG(lst.st_mode):
+                    status = "unreadable"
+                    error = f"monitor rules path is not a regular file: {rp}"
+                else:
+                    mtime = _monitor_iso(lst.st_mtime)
+                    size = int(lst.st_size)
+                    raw_bytes = Path(rp).read_bytes()
+                    text = raw_bytes.decode("utf-8")
+                    data = json.loads(text)
+                    parsed = _monitor_parse_rules_data(data, rp)
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
+                    version = parsed.get("version")
+            except FileNotFoundError:
+                status = "missing"
+                error = f"monitor rules file missing: {rp}"
+            except UnicodeDecodeError as e:
+                status = "invalid"
+                error = f"monitor rules is not valid UTF-8: {e.reason}"
+            except json.JSONDecodeError as e:
+                status = "invalid"
+                error = f"monitor rules invalid JSON: {e.msg} at line {e.lineno}"
+            except WorkerError as e:
+                status = "invalid"
+                error = e.message
+            except OSError as e:
+                status = "unreadable"
+                error = f"cannot read monitor rules {rp}: {type(e).__name__}: {e}"
+    prev_status = prev.get("status")
+    prev_sha = prev.get("sha256")
+    prev_version = prev.get("version")
+    prev_path = prev.get("path")
+    if status == "ok":
+        changed_content = (
+            prev_status != "ok" or prev_sha != sha or prev_path != rp
+            or (prev_version != version) or prev_gen == 0)
+        status_changed = prev_status != "ok" or changed_content
+        need_bump = (explicit or changed_content or prev_status != "ok"
+                     or prev_gen == 0)
+    else:
+        changed_content = False
+        status_changed = (prev_status != status or prev.get("error") != error
+                          or prev_path != rp)
+        need_bump = (prev_status == "ok") or status_changed or prev_gen == 0
+    gen = max(1, prev_gen + 1) if need_bump else prev_gen
+    if status == "ok" and parsed is not None:
+        rule_names = [m["name"] for m in parsed.get("metrics") or []]
+        requirements = []
+        for m in parsed.get("metrics") or []:
+            requirements.append({
+                "name": m["name"], "pattern": m["pattern"], "unit": m.get("unit"),
+                "min": m.get("min"), "max": m.get("max"),
+                "severity": m.get("severity"), "description": m.get("description")})
+        version_id = (str(version) if version is not None
+                      else "sha256:" + str(sha)[:16])
+        info = {
+            "required": True, "path": rp, "status": "ok", "error": None,
+            "sha256": sha, "version": version, "version_id": version_id,
+            "mtime": mtime, "size": size, "checked_at": now_iso,
+            "loaded_at": now_iso if need_bump else (prev.get("loaded_at") or now_iso),
+            "generation": gen, "rule_names": rule_names,
+            "requirements": requirements, "last_known": last_known,
+        }
+        compiled = _monitor_compile_rules(parsed)
+        compiled["_generation"] = gen
+        compiled["_version"] = version_id
+        compiled["_sha256"] = sha
+        if gen != prev_gen:
+            for a in state.get("anomalies") or []:
+                if (a.get("kind") == "rule_violation" and not a.get("recovered")
+                        and a.get("rule_generation") not in (None, gen)):
+                    a["rule_superseded"] = True
+                    a["rule_superseded_at"] = now_iso
+                    a["rule_superseded_by_generation"] = gen
+            # New rule generation: previous observations are stale until observed again.
+            _monitor_rebuild_metrics_view({**state, "rules": info,
+                                           "rules_generation": gen})
+        elif state.get("rules") != info:
+            pass
+        state["rules"] = info
+        state["rule_metric_names"] = rule_names
+        state["rules_generation"] = gen
+        if status_changed or explicit:
+            kind = ("rules_restored" if prev_status in ("missing", "invalid", "denied",
+                                                         "unreadable")
+                    else ("rules_changed" if changed_content or explicit else None))
+            if kind:
+                gap = _monitor_append_gap(
+                    state, rp, kind,
+                    f"rules {kind} at path {rp}; generation={gen} version_id={version_id} "
+                    f"sha256={sha} previous_status={prev_status} "
+                    f"previous_sha256={prev_sha}",
+                    path=rp, status="ok", generation=gen,
+                    version_id=version_id, sha256=sha, version=version,
+                    previous_status=prev_status, previous_sha256=prev_sha,
+                    previous_version=prev_version)
+                if root is not None:
+                    _monitor_append_jsonl(_monitor_events_path(root), {
+                        "ts": now_iso, "monitor_id": state.get("id"),
+                        "event": kind, "path": rp, "generation": gen,
+                        "version_id": version_id, "sha256": sha,
+                        "rule_names": rule_names})
+        return compiled
+    # Not valid / missing / denied / unreadable / invalid.
+    rule_names = prev.get("rule_names") or state.get("rule_metric_names") or []
+    if not isinstance(rule_names, list):
+        rule_names = []
+    info = {
+        "required": True, "path": rp, "status": status, "error": error,
+        "sha256": None, "version": None, "version_id": None,
+        "mtime": mtime, "size": size, "checked_at": now_iso,
+        "loaded_at": prev.get("loaded_at"), "generation": gen,
+        "rule_names": rule_names, "requirements": prev.get("requirements") or [],
+        "last_known": last_known or ({
+            "sha256": prev.get("sha256"), "version": prev.get("version"),
+            "version_id": prev.get("version_id"),
+            "rule_names": prev.get("rule_names") or [],
+            "requirements": prev.get("requirements") or [],
+            "generation": prev.get("generation")} if prev.get("sha256") else None),
+    }
+    state["rules"] = info
+    state["rule_metric_names"] = rule_names
+    state["rules_generation"] = gen
+    if status_changed or explicit:
+        gap_kind = {"missing": "rules_missing", "invalid": "rules_invalid",
+                    "denied": "rules_denied", "unreadable": "rules_unreadable"}.get(
+                        status, "rules_unavailable")
+        gap = _monitor_append_gap(
+            state, rp, gap_kind,
+            f"rules {status}: {error}; required path={rp}; generation={gen}; "
+            f"previous_status={prev_status} previous_sha256={prev_sha}",
+            path=rp, status=status, error=error, generation=gen,
+            previous_status=prev_status, previous_sha256=prev_sha,
+            previous_version=prev_version, rule_names=rule_names,
+            last_known=info.get("last_known"))
+        if root is not None:
+            _monitor_append_jsonl(_monitor_events_path(root), {
+                "ts": now_iso, "monitor_id": state.get("id"),
+                "event": gap_kind, "path": rp, "status": status,
+                "error": error, "generation": gen,
+                "previous_status": prev_status})
+    return {"metrics": [], "phases": [], "_by_name": {},
+            "_generation": gen, "_version": None}
 
 def _monitor_compile_regexes(patterns, label):
     out = []
@@ -4665,7 +4976,8 @@ def _monitor_build_spec_from_args(args, cfg, existing_spec=None):
         if not mid:
             mid = "mon-" + uuid.uuid4().hex[:10]
         _monitor_validate_id(mid)
-        cwd = validate_cwd(getattr(args, "cwd", None) or os.getcwd(), cfg)
+        cwd = _monitor_validate_monitor_cwd(
+            getattr(args, "cwd", None) or os.getcwd(), cfg, stored=False)
         log_args = getattr(args, "log", None) or []
         if not log_args:
             raise WorkerError("INVALID_ARGS", "monitor start requires at least one --log PATH")
@@ -4777,6 +5089,11 @@ def _monitor_build_spec_from_args(args, cfg, existing_spec=None):
         if not logs:
             raise WorkerError("INVALID_ARGS", "monitor must keep at least one log")
         spec["logs"] = logs
+    auth = _monitor_spec_authorization(cfg, spec)
+    if not auth.get("ok"):
+        first = (auth.get("errors") or [{}])[0]
+        raise WorkerError(first.get("code") or "CWD_NOT_ALLOWED",
+                          first.get("error") or "monitor update violates current path authorization")
     return spec
 
 
@@ -5408,6 +5725,70 @@ def _monitor_append_gap(state, source, kind, detail, **extra):
     if len(gaps) > 1000:
         del gaps[:len(gaps) - 1000]
     return gap
+
+
+def _monitor_refresh_authorization(cfg_holder, state, root, now):
+    prev = state.get("authorization") or {}
+    now_iso = _monitor_iso(now)
+    cfg_error = None
+    try:
+        cfg = load_config()
+        cfg_holder["cfg"] = cfg
+    except WorkerError as e:
+        cfg = cfg_holder.get("cfg")
+        cfg_error = f"{e.code}: {e.message}"
+    if cfg_error:
+        spec = state.get("spec") or {}
+        auth = {
+            "ok": False, "checked_at": now_iso, "config_error": cfg_error,
+            "cwd": {"path": spec.get("cwd"), "ok": False,
+                    "code": "INVALID_CONFIG", "error": cfg_error},
+            "sources": {p: {"ok": False, "code": "INVALID_CONFIG", "error": cfg_error}
+                        for p in (spec.get("logs") or [])},
+            "rules": {"path": spec.get("rules_path"), "ok": False,
+                      "code": "INVALID_CONFIG", "error": cfg_error},
+            "errors": [{"kind": "config", "path": None, "code": "INVALID_CONFIG",
+                        "error": cfg_error}],
+        }
+    else:
+        auth = _monitor_spec_authorization(cfg, state.get("spec") or {})
+
+    def sig(a):
+        return (bool(a.get("ok")),
+                tuple((e.get("kind"), e.get("path"), e.get("code"), e.get("error"))
+                      for e in (a.get("errors") or [])),
+                a.get("config_error"))
+
+    if sig(auth) != sig(prev):
+        if not auth.get("ok"):
+            first = (auth.get("errors") or [{}])[0]
+            gap = _monitor_append_gap(
+                state, "monitor", "authorization_denied",
+                f"monitor path authorization failed: {first.get('error')} "
+                f"(errors={auth.get('errors')})",
+                errors=auth.get("errors"), config_error=auth.get("config_error"),
+                checked_at=now_iso)
+            if root is not None:
+                _monitor_append_jsonl(_monitor_events_path(root), {
+                    "ts": now_iso, "monitor_id": state.get("id"),
+                    "event": "authorization_denied",
+                    "errors": auth.get("errors"),
+                    "config_error": auth.get("config_error")})
+        elif prev.get("ok") is False:
+            gap = _monitor_append_gap(
+                state, "monitor", "authorization_restored",
+                "monitor path authorization restored; monitoring may resume for "
+                "authorized paths",
+                checked_at=now_iso)
+            if root is not None:
+                _monitor_append_jsonl(_monitor_events_path(root), {
+                    "ts": now_iso, "monitor_id": state.get("id"),
+                    "event": "authorization_restored"})
+        auth["previous_ok"] = prev.get("ok")
+    else:
+        auth["previous_ok"] = prev.get("previous_ok", prev.get("ok"))
+    state["authorization"] = auth
+    return cfg, cfg_error, auth
 
 
 def _monitor_source_unit_for_match(text, m):
@@ -7402,6 +7783,12 @@ def _monitor_apply_update_spec(cfg, state, new_spec):
             raise WorkerError("INVALID_ARGS", "end_patterns must be a non-empty list")
         _monitor_compile_regexes(pats, "end_patterns")
         spec["end_patterns"] = list(pats)
+    _monitor_validate_monitor_cwd(spec.get("cwd"), cfg, stored=True)
+    auth = _monitor_spec_authorization(cfg, spec)
+    if not auth.get("ok"):
+        first = (auth.get("errors") or [{}])[0]
+        raise WorkerError(first.get("code") or "CWD_NOT_ALLOWED",
+                          first.get("error") or "monitor update violates current path authorization")
     # ensure file state entries exist for newly added logs
     for p in spec.get("logs") or []:
         if p not in state.setdefault("files", {}):
@@ -8375,6 +8762,21 @@ def cmd_monitor_resume(args, cfg):
                 if state.get("status") in ("finished", "stopped", "failed"):
                     raise WorkerError("MONITOR_BUSY",
                                       f"monitor {mid} is terminal ({state.get('status')}); cannot resume")
+                auth = _monitor_spec_authorization(cfg, state.get("spec") or {})
+                state["authorization"] = auth
+                if not auth.get("ok"):
+                    first = (auth.get("errors") or [{}])[0]
+                    state["last_authorization_error"] = first
+                    try:
+                        _monitor_append_jsonl(_monitor_events_path(root), {
+                            "ts": _monitor_iso(), "monitor_id": mid,
+                            "event": "resume_denied", "errors": auth.get("errors")})
+                        _monitor_save_state(root, state)
+                    except Exception:
+                        pass
+                    raise WorkerError(first.get("code") or "CWD_NOT_ALLOWED",
+                                      "monitor resume denied by current authorization: "
+                                      + str(first.get("error")))
                 st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
                 state = st
                 alive = _monitor_daemon_alive(root)
@@ -8441,17 +8843,41 @@ def cmd_monitor_recover(args, cfg):
                 results.append({"ok": True, "monitor_id": mid, "action": "terminal",
                                 "status": state.get("status")})
                 continue
+            auth = _monitor_spec_authorization(cfg, state.get("spec") or {})
+            state["authorization"] = auth
+            if not auth.get("ok"):
+                first = (auth.get("errors") or [{}])[0]
+                state["last_authorization_error"] = first
+                try:
+                    _monitor_append_jsonl(_monitor_events_path(root), {
+                        "ts": _monitor_iso(), "monitor_id": mid,
+                        "event": "recovery_denied", "errors": auth.get("errors")})
+                    _monitor_save_state(root, state)
+                except Exception:
+                    pass
+                results.append({
+                    "ok": False, "monitor_id": mid, "action": "recovery_denied",
+                    "error_code": first.get("code") or "CWD_NOT_ALLOWED",
+                    "error": "monitor recovery denied by current authorization: "
+                             + str(first.get("error")),
+                    "errors": auth.get("errors")})
+                continue
             st, proc = _monitor_launch_daemon(state.get("spec") or {}, root)
             results.append({"ok": True, "monitor_id": mid, "action": "recovered",
                             "pid": proc.pid,
                             "status": _monitor_effective_status(st, _monitor_daemon_alive(root))})
         finally:
             _monitor_release_start_lock(guard_fd)
-    obj = {"ok": True, "count": len(results), "results": results}
+    all_ok = all(r.get("ok") for r in results)
+    obj = {"ok": all_ok, "count": len(results), "results": results}
+    if not all_ok:
+        denied = [r for r in results if not r.get("ok")]
+        obj["error_code"] = denied[0].get("error_code") or "CWD_NOT_ALLOWED"
+        obj["error"] = denied[0].get("error")
     text = "\n".join(f"{r.get('monitor_id')}: {r.get('action', 'ERROR')} "
                      f"status={r.get('status')} {r.get('error', '')}" for r in results)
     _monitor_output(args, obj, text or "no monitors")
-    return 0
+    return 0 if all_ok else 2
 
 
 def _monitor_force_stop_daemon(root, state, mid):
