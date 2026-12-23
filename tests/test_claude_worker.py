@@ -1905,14 +1905,18 @@ class TestAuditUnicodeAndAlignment(Base):
                 self.assertIn("legacy one", r_tb.stdout)
                 self.assertIn("legacy two", r_tb.stdout)
 
-        # historical result-only events with a single call: validated pair is reliable
+        # historical result-only events with a single call: no call_id, no init
+        # boundary, no meta.call_ids -> insufficient evidence, must stay uncertain
+        # (v1.2.7 tightens the earlier single-pair fallback documented in README).
         calls_c = [call_rec("legacycidc", "solo task", str(self.dirA), "solo result")]
         st_c, env_c = make_legacy_state("legacy_single", ["solo result"],
                                         include_init=False, calls=calls_c, meta=False)
         sjc = self.strict_json(self.run_cw(["show", sid, "--json"], env_extra=env_c).stdout)
         self.assertEqual(sjc["results"], ["solo result"])
-        self.assertEqual(sjc["call_results"][0]["status"], "matched")
-        self.assertEqual(sjc["call_results"][0]["result"], "solo result")
+        self.assertEqual(sjc["call_results"][0]["status"], "uncertain")
+        self.assertIsNone(sjc["call_results"][0]["result"])
+        self.assertEqual(len(sjc["unassigned_results"]), 1)
+        self.assertEqual(sjc["unassigned_results"][0]["result"], "solo result")
 
         # equal counts without call_id/init boundaries are not blindly index-paired
         calls_d = [call_rec("legacycidd1", "task one", str(self.dirA), "unmarked one"),
