@@ -212,7 +212,7 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 - Worker 的输出是辅助分析证据。涉及求解器修改、物理模型判断、科研结论的关键内容，必须由主 Agent 独立复核（必要时自己打开文件核对）。
 - 复核 Worker 引用的路径是否来自权威目录/版本（而不是旧副本、编译产物或其他算例）。
 - 不得将 Worker 的未经验证推断当作已证实事实；保留 Worker 的不确定性声明与限制说明，不要把推断改写成确定结论。
-- 同一主题/算例的追问优先 `resume <session_id>` 复用上下文（省 token）；新主题/算例优先新建会话，避免历史上下文与新目录混用。`resume` 默认继承会话最初工作目录（`original_cwd`）、历史 `add_dirs` 与上下文。显式 `--cwd` 只对本次调用生效，不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会重新校验并持久化更新会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同时用）。
+- 同一主题/算例的追问优先 `resume <session_id>` 复用上下文（省 token）；新主题/算例优先新建会话，避免历史上下文与新目录混用。`resume` 默认继承会话最初工作目录（`original_cwd`）、历史 `add_dirs` 与上下文。显式 `--cwd` 只对本次调用生效，不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会重新校验并持久化更新会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同时用）。临时 `--cwd` 若与历史 `add_dirs` 中的目录重合，本次实际传给 CLI 的 `add_dirs` 会临时去掉该目录（去重），但会话元数据里的持久化 `add_dirs` 保留，下次回到原 cwd 续聊会恢复它。
 - Worker 失败或部分完成时，主 Agent 必须如实说明；可用 `claude-worker show <session_id> --text` / `list --status failed` 查看已有记录，必要时拆小任务重试或在该会话上续聊。
 - Worker 不能再派 Worker（只读工具集里没有 Bash / Agent 工具）；需要进一步并行时由主 Agent 拆分任务，并给每个 Worker 互不重叠的范围与目录。
 
@@ -248,10 +248,10 @@ Worker 看不到你的对话上下文，也不知道每个目录是什么。为�
 
 ## 数据外发与隐私
 
-Worker 的模型由 Claude Code 的配置决定（本机为外部模型服务，如 DeepSeek）。Worker 读取的文件内容、工具返回内容和任务文本会发送给该模型服务。工具层有敏感路径黑名单（如 SSH 密钥、云凭据、`.env`、`~/.claude`、审计目录等）并默认隐藏模型思考内容，但这只是合理防护，不能保证绝对安全：
+Worker 的模型由 Claude Code 的配置决定（本机为外部模型服务，如 DeepSeek）。Worker 读取的文件内容、工具返回内容和任务文本会发送给该模型服务。工具层有敏感路径黑名单（如 SSH 密钥、云凭据、`.env`、`.env.*`、`~/.claude`、审计目录等）并默认隐藏模型思考内容，但这只是合理防护，不能保证绝对安全：
 
 - 不要把真实凭据、私钥、未公开敏感数据或不允许外发的科研数据交给 Worker。
-- 任务里不要要求读取 `.env`、`*key*` 等敏感文件；若在项目中遇到疑似凭据/密钥，只在报告里说明位置并提示，不要在结果中复述其内容。
+- 任务里不要要求读取 `.env`、`.env.*`、`*key*` 等敏感文件；若在项目中遇到疑似凭据/密钥，只在报告里说明位置并提示，不要在结果中复述其内容。
 - 审计记录保存在 `~/.local/state/claude-worker/`（600 权限），包含任务摘要、工具调用和最终汇报。
 
 ## 其他注意
@@ -259,7 +259,7 @@ Worker 的模型由 Claude Code 的配置决定（本机为外部模型服务，
 - 必须通过 wrapper 调用，不要绕过它直接调用 `claude -p`（wrapper 负责工具限制、超时、锁、审计与敏感路径防护）。
 - 默认只读工具集只有 `Glob`、`Grep`、`Read`，没有 `Bash`、`Edit`、`Write`、`WebFetch`：不能运行/编译求解器、不能联网，也不能再派 Worker；运行时行为只能基于源码/日志分析并注明局限，若只有编译产物而无源码应明确说明无法证实。
 - `--caller` 填主 Agent 名称或任务标识（如 `codex`、`claude-code`），便于 `list --caller` 审计。
-- `resume` 默认恢复会话的 `original_cwd` 与历史 `add_dirs`；显式 `--cwd` 只对本次调用生效且不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会校验并持久化更新会话元数据；`--clear-add-dirs` 清除继承的 `add_dirs`（不能与 `--add-dir` 同用）。切换独立算例/目录优先新建会话。
+- `resume` 默认恢复会话的 `original_cwd` 与历史 `add_dirs`；显式 `--cwd` 只对本次调用生效且不改变 `original_cwd`（下次不传 `--cwd` 仍回到最初目录）；显式 `--add-dir` 会校验并持久化更新会话元数据；`--clear-add-dirs` 清除继承的 `add_dirs`（不能与 `--add-dir` 同用）。临时 `--cwd` 与历史 `add_dirs` 重合时本次执行去重（有效 `add_dirs` 临时为空/去掉该项），但持久化 `add_dirs` 不清除、回到原 cwd 会恢复。切换独立算例/目录优先新建会话。
 - 优先使用最小 `--cwd` 加 `--add-dir` 组合多个目录，不要用很宽的祖先目录当 `--cwd`。
 - 工具执行期间（已发出 `tool_use`、等待 `tool_result`，如大日志 Grep / 慢 Read）静默不会触发 `STALL_TIMEOUT`；模型自身长时间无输出仍受 `stall_timeout_s` 限制；整次调用始终受 `total_timeout_s` 限制。超大日志任务请适当调大 `--timeout`。
 - 需要更多细节时用 `claude-worker show <session_id> --text`，不要让 Worker 重复叙述。

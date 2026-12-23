@@ -4,7 +4,7 @@
 
 附带一份符合 [Agent Skills](https://agentskills.io) 标准的全局 skill，Claude Code / Codex / Gemini 等能自动发现它。
 
-当前版本：**v1.2.2**（2026-12-23 工程化升级 + 验收补丁 + Codex 验收改进，见 [CHANGELOG](CHANGELOG.md)）。
+当前版本：**v1.2.3**（2026-12-23 工程化升级 + 验收补丁 + Codex 验收改进 + 稳定性修复，见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 1. 系统架构
 
@@ -174,7 +174,7 @@ claude-worker run --resume <session_id> --cwd /abs/dir "追问"
 - 续聊默认恢复会话原始工作目录 `original_cwd`（来自 `sessions/<sid>.json`；历史会话依次回退到 events 的 init 事件 cwd、calls 索引），不会静默使用调用方当前目录；无法确定时要求显式 `--cwd`。
 - 显式 `--cwd` 只对本次调用生效：会重新校验 `allowed_roots`，但**不改变** `original_cwd`；下次不传 `--cwd` 的续聊仍回到会话最初目录。
 - `add_dirs` 同样从 `sessions/<sid>.json` 恢复并重新做存在性与 `allowed_roots` 校验（恢复的目录越界报 `CWD_NOT_ALLOWED`、缺失报 `INVALID_CWD`，且不启动子进程）；显式 `--add-dir` 以新值为准并**持久化更新**会话元数据；`--clear-add-dirs` 可清除继承的附加目录（不能与 `--add-dir` 同用）。
-- 切换独立算例/目录时优先**新建会话**（避免历史上下文与新目录混用）；`resume` 会继承历史 `add_dirs`，只切 `--cwd` 不会清掉它们。
+- 切换独立算例/目录时优先**新建会话**（避免历史上下文与新目录混用）；`resume` 会继承历史 `add_dirs`，只切 `--cwd` 不会清掉它们。若临时 `--cwd` 恰好等于历史 `add_dirs` 中的某个目录：本次实际传给 CLI 的 `add_dirs` 会临时去重去掉它（payload/calls 的有效 `add_dirs` 为空/不含该项），但 session meta 中的持久化 `add_dirs` 保留，下次回到原 cwd 续聊会恢复。
 - 同一 `session_id` 同时只能有一个 `resume`；底层返回的 session_id 与请求不一致会报 `SESSION_ID_MISMATCH`。
 
 ## 8. 并发调用

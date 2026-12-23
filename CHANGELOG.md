@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.3 — 2026-12-23
+- Stability fixes from v1.2.2 acceptance:
+  - Separate persisted session `add_dirs` from per-call effective `add_dirs`: a temporary
+    `--cwd` equal to a saved add-dir no longer erases it from session metadata; effective
+    dirs are deduped against the current cwd for CLI/payload/calls, persisted list is kept
+    (restored when returning to the original cwd).
+  - `--dry-run` validates STATE_DIR path type/owner/symlink and fatal permission problems
+    (same AUDIT_ERROR semantics as a real run).
+  - CLI numeric validation: `--timeout`/`--stall-timeout` must be finite and > 0,
+    `--budget` finite and >= 0 (rejects negative/NaN/Infinity; keeps JSON standard-compliant).
+  - Offline tests isolate auth env (simulated ANTHROPIC_AUTH_TOKEN) instead of depending
+    on host env.
+  - SKILL.md privacy wording adds `.env.*`; list default output compresses multiline caller.
+- Tests: 53 offline tests (new: resume cwd equal saved add-dir, dry-run state regular file,
+  non-finite/negative CLI values, auth env isolation, multiline caller).
+
 ## v1.2.2 — 2026-12-23
 - From Codex end-to-end skill acceptance: SKILL.md gains host-sandbox guidance
   (Codex restricted sandbox ECONNREFUSED), delegation decision table + proactive
