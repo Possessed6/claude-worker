@@ -974,12 +974,6 @@ class TestCallIntegration(Base):
         self.assertIn(str(evil), d["error"])
         self.assertEqual(stat.S_IMODE(weird.stat().st_mode), before_mode)
         self.assertEqual(self.fake_entries(), [])
-        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        d2 = strict_json(r.stdout)
-        self.assertEqual(d2["error_code"], "AUDIT_ERROR")
-        self.assertIn(str(evil), d2["error"])
-        self.assertEqual(self.fake_entries(), [])
 
         m = load_module(self.home, state=weird)
         inspected = m.inspect_state_tree()
@@ -987,6 +981,13 @@ class TestCallIntegration(Base):
         self.assertTrue(any(x["code"] == "permissions_too_open" for x in inspected["warnings"]))
         self.assertTrue(all(x["severity"] == "error" for x in inspected["errors"]))
         self.assertTrue(all(x["severity"] == "warning" for x in inspected["warnings"]))
+
+        r = self.run_cw(["run", "--cwd", str(self.dirA), "ECHO:x"], env_extra=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        d2 = strict_json(r.stdout)
+        self.assertEqual(d2["error_code"], "AUDIT_ERROR")
+        self.assertIn(str(evil), d2["error"])
+        self.assertEqual(self.fake_entries(), [])
 
         # fatal problem without any permission warning, despite path containing "too open"
         st2 = self.home / "perm-too open-no-warning"
@@ -1072,13 +1073,13 @@ class TestCallIntegration(Base):
                 self.assertFalse(self.state.exists())
 
         self.write_config(total_timeout_s="5.5", queue_timeout_s="3",
-                          default_budget_usd="0")
+                          default_budget_usd="1.25")
         r = self.run_cw(["run", "--dry-run", "--cwd", str(self.dirA), "ECHO:x"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         d = strict_json(r.stdout)
         self.assertTrue(d["ok"])
         self.assertEqual(d["would_run"]["total_timeout_s"], 5.5)
-        self.assertEqual(d["would_run"]["budget_usd"], 0.0)
+        self.assertEqual(d["would_run"]["budget_usd"], 1.25)
         self.assertEqual(self.fake_entries(), [])
 
         self.write_config()
