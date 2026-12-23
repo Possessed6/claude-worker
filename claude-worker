@@ -4680,7 +4680,8 @@ def _monitor_parse_rules_data(data, rp):
             "version": version, "description": data.get("description")}
 
 
-def _monitor_rule_definition_hash(name, pattern, value_group, unit, mn, mx, severity):
+def _monitor_rule_definition_hash(name, pattern, value_group, unit, mn, mx, severity,
+                                  include_value_group=True):
     def _norm(x):
         if isinstance(x, bool) or x is None:
             return x
@@ -4688,9 +4689,10 @@ def _monitor_rule_definition_hash(name, pattern, value_group, unit, mn, mx, seve
             return float(x)
         return x
     payload = {"name": name, "pattern": pattern,
-               "value_group": value_group if value_group is not None else "value",
                "unit": unit, "min": _norm(mn), "max": _norm(mx),
                "severity": severity if severity is not None else "abnormal"}
+    if include_value_group:
+        payload["value_group"] = value_group if value_group is not None else "value"
     return hashlib.sha256(json.dumps(
         payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -4705,13 +4707,18 @@ def _monitor_rule_definition_map(parsed):
 
 
 def _monitor_rule_defs_from_requirements(reqs):
+    """Legacy requirements fingerprints: when value_group was not stored, compare
+    without the group field so a custom value_group does not look like a change."""
     out = {}
     for r in reqs or []:
         if not isinstance(r, dict) or not isinstance(r.get("name"), str):
             continue
-        out[r["name"]] = _monitor_rule_definition_hash(
+        has_group = "value_group" in r and r.get("value_group") is not None
+        h = _monitor_rule_definition_hash(
             r.get("name"), r.get("pattern"), r.get("value_group", "value"),
-            r.get("unit"), r.get("min"), r.get("max"), r.get("severity"))
+            r.get("unit"), r.get("min"), r.get("max"), r.get("severity"),
+            include_value_group=has_group)
+        out[r["name"]] = (has_group, h)
     return out
 
 
@@ -4940,6 +4947,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
     prev_def = None
     prev_def_legacy_sha = False
     old_rule_defs = {}
+    old_req_defs = {}
     if prev_status == "ok":
         if prev.get("definition_sha256"):
             prev_def = prev.get("definition_sha256")
@@ -4948,7 +4956,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
             prev_def_legacy_sha = True
         old_rule_defs = dict(prev.get("rule_definitions") or {})
         if not old_rule_defs:
-            old_rule_defs = _monitor_rule_defs_from_requirements(
+            old_req_defs = _monitor_rule_defs_from_requirements(
                 prev.get("requirements") or [])
     else:
         lk_prev = prev.get("last_known") or {}
@@ -4959,7 +4967,7 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
             prev_def_legacy_sha = True
         old_rule_defs = dict(lk_prev.get("rule_definitions") or {})
         if not old_rule_defs:
-            old_rule_defs = _monitor_rule_defs_from_requirements(
+            old_req_defs = _monitor_rule_defs_from_requirements(
                 lk_prev.get("requirements") or prev.get("requirements") or [])
     if status == "ok" and prev_def is not None:
         if prev_def_legacy_sha:
@@ -5010,13 +5018,26 @@ def _monitor_refresh_rules(cfg, root, state, now, explicit=False, authorization=
         compiled["_version"] = version_id
         compiled["_sha256"] = sha
         new_rule_defs = rule_defs or {}
+        new_metric_map = {m["name"]: m for m in (parsed or {}).get("metrics") or []}
         if old_rule_defs:
             changed_rule_names = {
                 name for name, dsha in new_rule_defs.items()
                 if old_rule_defs.get(name) != dsha}
+        elif old_req_defs:
+            changed_rule_names = set()
+            for name, (has_group, old_h) in old_req_defs.items():
+                m = new_metric_map.get(name)
+                if m is None:
+                    continue
+                new_h = _monitor_rule_definition_hash(
+                    m.get("name"), m.get("pattern"), m.get("value_group"),
+                    m.get("unit"), m.get("min"), m.get("max"), m.get("severity"),
+                    include_value_group=has_group)
+                if new_h != old_h:
+                    changed_rule_names.add(name)
         elif definition_changed:
-            # legacy state without per-rule fingerprints: conservatively treat
-            # all currently present rules as changed
+            # legacy state without per-rule fingerprints or requirements:
+            # conservatively treat all currently present rules as changed
             changed_rule_names = set(new_rule_defs.keys())
         else:
             changed_rule_names = set()
