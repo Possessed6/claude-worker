@@ -49,6 +49,7 @@ claude-worker（Python 3 标准库）
 ~/.claude/skills/claude-worker/SKILL.md          Claude Code 读取（独立副本）
 ~/.claude/skills/claude-worker/references/       按需参考文件（与上侧保持相同副本）
 ~/.config/claude-worker/README.md / PRIVACY.md   部署文档副本
+examples/codex-AGENTS.md              仓库内参考：Codex 全局 ~/.codex/AGENTS.md 示例
 ~/.local/state/claude-worker/          状态与审计（目录 700、文件 600）
   ├─ calls.jsonl                       调用索引（8 MiB 轮转）
   ├─ events/<session_id>.jsonl         原始 stream-json 事件流（单会话 50 MiB 封顶）
@@ -412,6 +413,7 @@ claude-worker monitor recover --all --json
 - Claude Code：全局 skill 位于 `~/.claude/skills/claude-worker/SKILL.md`，会话启动时自动发现；可以自然语言触发（“用 claude-worker / 调用 Claude 作为子代理 / 让 DeepSeek 帮忙分析 / 委派给子代理”等），或输入 `/claude-worker` 显式加载。
 - Codex：读取 `~/.agents/skills/claude-worker/SKILL.md`（可选的 `agents/openai.yaml` 提供通用科研协作/持续监测的 `display_name`、`short_description`、`default_prompt` 界面元数据）；用 `/skills` 或 `$claude-worker` 显式调用，或按描述隐式触发（Codex 各版本行为略有差异）。详细模板和监测专项说明按需读取同目录下 `references/` 文件；是否在 VS Code 插件设置页显示独立条目由 Codex 扩展决定，这里无法保证；以 `$claude-worker` / `/skills` 入口为准。
 - 调用方需要能执行 `/home/mhr23/.local/bin/claude-worker`（或本机对应绝对路径）；若权限模式要求审批，首次需放行。
+- Codex 全局 `~/.codex/AGENTS.md` 的多模型协作规则示例随仓库提供在 [examples/codex-AGENTS.md](examples/codex-AGENTS.md)：可复制到 `~/.codex/AGENTS.md`，并按本机实际安装路径调整 `~/.agents/skills/claude-worker/SKILL.md` 与 `~/.local/bin/claude-worker`。本仓库的 `install.sh` 不会自动覆盖现有 `~/.codex/AGENTS.md`。
 
 ### 贴近科研场景的示例
 
